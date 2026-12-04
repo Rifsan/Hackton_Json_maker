@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>Hackton JSON Maker</title>
+  <style>
+    :root { font-family: "Segoe UI", Arial, sans-serif; color: #172322; background: #f6f8f7; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    header { background: #112623; color: #fff; border-bottom: 3px solid #42b691; }
+    .inner, main { width: min(100% - 48px, 1100px); margin-inline: auto; }
+    .inner { height: 62px; display: flex; align-items: center; }
+    h1 { font-size: 20px; margin: 0; font-weight: 650; }
+    h2 { font-size: 15px; margin: 0; }
+    main { padding-block: 28px; }
+    .toolbar, .control, .actions, .tabs, .pagination { display: flex; align-items: center; gap: 12px; }
+    .toolbar, .actions { justify-content: space-between; }
+    .control, .toolbar, .actions { flex-wrap: wrap; }
+    .control { min-width: 0; }
+    .file-label { display: block; font-size: 13px; font-weight: 650; margin-block-end: 7px; }
+    input, button { font: inherit; font-size: 14px; }
+    input[type=file] { max-width: 100%; }
+    input::file-selector-button, button {
+      border: 1px solid #b6c6c1; border-radius: 6px; background: white; color: #172322;
+      padding: 8px 13px; cursor: pointer; font: inherit; font-weight: 600;
+    }
+    input::file-selector-button { margin-inline-end: 10px; }
+    button:disabled { opacity: .48; cursor: default; }
+    button.primary { background: #17634c; color: #fff; border-color: #17634c; }
+    :focus-visible { outline: 2px solid #278365; outline-offset: 3px; }
+    .status { font-size: 13px; color: #455953; min-height: 20px; margin: 8px 0 12px; overflow-wrap: anywhere; }
+    .status.error { color: #9a271e; }
+    .stats {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0 0 26px;
+      background: #fff; border-block: 1px solid #d5ded9;
+    }
+    .stats div { padding: 14px; border-inline-end: 1px solid #e1e7e3; min-width: 0; }
+    .stats div:last-child { border-inline-end: 0; }
+    .stats dt { color: #4d5d58; font-size: 13px; overflow-wrap: anywhere; }
+    .stats dd { margin: 3px 0 0; font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+    .stats div:nth-child(2) dd { color: #17634c; }
+    .preview { border-top: 1px solid #d5ded9; }
+    .actions { padding-block: 10px; }
+    .search { position: relative; width: min(285px, 100%); }
+    .search input { padding: 8px 10px; width: 100%; border: 1px solid #b6c6c1; border-radius: 6px; }
+    .tabs { gap: 4px; }
+    .tabs button { border-color: transparent; background: transparent; color: #455953; }
+    .tabs button[aria-selected=true] { background: #e3efe9; color: #11563f; }
+    .table-wrap { overflow-x: auto; border-block: 1px solid #d5ded9; background: white; }
+    table { border-collapse: collapse; table-layout: fixed; width: 100%; text-align: left; font-size: 14px; }
+    thead { background: #edf2ef; color: #344840; }
+    th, td { padding: 10px 12px; overflow-wrap: anywhere; vertical-align: top; }
+    td { border-block-start: 1px solid #e5ebe7; }
+    th:nth-child(1) { width: 65px; }
+    th:nth-child(2) { width: 24%; }
+    th:nth-child(3) { width: 25%; }
+    .empty { padding: 25px 12px; color: #52645d; }
+    pre { margin: 0; min-height: 150px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+      padding: 14px; background: #fff; border-block: 1px solid #d5ded9; font-size: 13px; }
+    .pagination { justify-content: flex-end; margin: 10px 0; min-height: 36px; }
+    .pagination output { min-width: 72px; text-align: center; font-size: 13px; }
+    @media (max-width: 580px) {
+      .inner, main { width: calc(100% - 28px); }
+      main { padding-block: 18px; }
+      .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .stats div:nth-child(2) { border-inline-end: 0; }
+      .stats div:nth-child(-n+2) { border-bottom: 1px solid #e1e7e3; }
+      table { min-width: 560px; }
+    }
+  </style>
+</head>
+<body>
+  <header><div class="inner"><h1>Hackton JSON Maker</h1></div></header>
+  <main>
+    <section aria-label="Impor dan ekspor">
+      <div class="toolbar">
+        <div class="control">
+          <div>
+            <label class="file-label" for="file">File CSV</label>
+            <input id="file" type="file" accept=".csv,.tsv,text/csv,text/tab-separated-values">
+          </div>
+        </div>
+        <button id="download" class="primary" disabled>Unduh JSON</button>
+      </div>
+      <p class="status" id="status" role="status">Belum ada CSV.</p>
+      <dl class="stats" aria-label="Ringkasan impor">
+        <div><dt>Baris CSV</dt><dd id="source_rows">0</dd></div>
+        <div><dt>Draf</dt><dd id="drafts">0</dd></div>
+        <div><dt>Duplikat</dt><dd id="duplicates">0</dd></div>
+        <div><dt>Dilewati</dt><dd id="skipped">0</dd></div>
+      </dl>
+    </section>
+    <section class="preview" aria-label="Pratinjau">
+      <div class="actions">
+        <div class="tabs" role="tablist" aria-label="Format pratinjau">
+          <button id="table-tab" role="tab" aria-selected="true" aria-controls="table" type="button">Tabel</button>
+          <button id="json-tab" role="tab" aria-selected="false" aria-controls="json" type="button">JSON</button>
+        </div>
+        <label class="search"><input id="search" type="search" aria-label="Cari draf" placeholder="Cari draf" disabled></label>
+      </div>
+      <div id="table" class="table-wrap" role="tabpanel" aria-labelledby="table-tab" tabindex="0">
+        <table>
+          <thead><tr><th>Baris</th><th>Domain</th><th>Kategori sumber</th><th>URL masukan</th></tr></thead>
+          <tbody id="body"></tbody>
+        </table>
+      </div>
+      <pre id="json" role="tabpanel" aria-labelledby="json-tab" tabindex="0" hidden></pre>
+      <div class="pagination">
+        <button id="prev" type="button" aria-label="Halaman sebelumnya" title="Halaman sebelumnya" disabled>&larr;</button>
+        <output id="page" aria-label="Halaman pratinjau">0 / 0</output>
+        <button id="next" type="button" aria-label="Halaman berikutnya" title="Halaman berikutnya" disabled>&rarr;</button>
+      </div>
+    </section>
+  </main>
+  <script>
+    'use strict';
+    const el = (id) => document.getElementById(id);
+    const pageSize = 20;
+    const fields = ['source_rows', 'drafts', 'duplicates', 'skipped'];
+    let bundle = null;
+    let page = 0;
+    let fileName = 'draf';
+    let activeLoad = 0;
+    const formatter = new Intl.NumberFormat('id-ID');
+
+    function render() {
+      const query = el('search').value.toLowerCase().trim();
+      const all = bundle ? bundle.records : [];
+      const matches = query ? all.filter(({claims_json: claim, internal_tracking: tracking}) =>
+        [claim.seed_domain, claim.kategori_sumber, tracking.observed_url, tracking.nama_situs]
+          .some((value) => value && value.toLowerCase().includes(query))
+      ) : all;
+      const last = Math.max(0, Math.ceil(matches.length / pageSize) - 1);
+      page = Math.max(0, Math.min(last, page));
+      const visible = matches.slice(page * pageSize, (page + 1) * pageSize);
+      const body = document.createDocumentFragment();
+      for (const draft of visible) {
+        const row = document.createElement('tr');
+        for (const value of [draft.source_row, draft.claims_json.seed_domain,
+          draft.claims_json.kategori_sumber, draft.internal_tracking.observed_url]) {
+          const cell = document.createElement('td');
+          cell.textContent = value ?? '-';
+          row.append(cell);
+        }
+        body.append(row);
+      }
+      if (!visible.length) {
+        const row = document.createElement('tr');
+        const cell = document.createElement('td');
+        cell.colSpan = 4;
+        cell.className = 'empty';
+        cell.textContent = bundle ? 'Tidak ada draf yang cocok.' : 'Pratinjau kosong.';
+        row.append(cell);
+        body.append(row);
+      }
+      el('body').replaceChildren(body);
+      el('json').textContent = JSON.stringify(visible, null, 2);
+      el('page').textContent = matches.length ? `${page + 1} / ${last + 1}` : '0 / 0';
+      el('prev').disabled = page === 0;
+      el('next').disabled = page === last;
+    }
+
+    function setView(showJson) {
+      el('table').hidden = showJson;
+      el('json').hidden = !showJson;
+      el('table-tab').setAttribute('aria-selected', String(!showJson));
+      el('json-tab').setAttribute('aria-selected', String(showJson));
+    }
+
+    el('table-tab').addEventListener('click', () => setView(false));
+    el('json-tab').addEventListener('click', () => setView(true));
+    el('search').addEventListener('input', () => { page = 0; render(); });
+    el('prev').addEventListener('click', () => { page--; render(); });
+    el('next').addEventListener('click', () => { page++; render(); });
+    el('file').addEventListener('change', async (event) => {
+      const [file] = event.target.files;
+      if (!file) return;
+      const load = ++activeLoad;
+      el('status').classList.remove('error');
+      el('status').textContent = 'Membaca ' + file.name + '...';
+      el('download').disabled = true;
+      el('search').disabled = true;
+      try {
+        if (file.size > 16 * 1024 * 1024) throw new Error('CSV melebihi 16 MiB.');
+        const response = await fetch('/api/convert', { method: 'POST', body: file });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Konversi gagal.');
+        if (load !== activeLoad) return;
+        bundle = result;
+        fileName = file.name.replace(/\.[^.]+$/, '') || 'draf';
+        el('status').textContent = file.name;
+      } catch (error) {
+        if (load !== activeLoad) return;
+        bundle = null;
+        el('status').classList.add('error');
+        el('status').textContent = error.message;
+      }
+      for (const field of fields) el(field).textContent = formatter.format(bundle?.summary[field] ?? 0);
+      el('search').value = '';
+      el('search').disabled = !bundle?.records.length;
+      el('download').disabled = !bundle?.records.length;
+      page = 0;
+      render();
+    });
+    el('download').addEventListener('click', () => {
+      if (!bundle) return;
+      const data = new Blob([JSON.stringify(bundle, null, 2) + '\n'], {type: 'application/json'});
+      const href = URL.createObjectURL(data);
+      const link = document.createElement('a');
+      link.href = href;
+      link.download = fileName + '-draf.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(href), 1000);
+    });
+    render();
+  </script>
+</body>
+</html>

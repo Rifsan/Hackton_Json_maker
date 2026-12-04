@@ -1,0 +1,7 @@
+/target/
+/exports/
+*.csv
+*.exe
+*.pdb
+.env
+.env.*
