@@ -394,3 +394,396 @@ async fn m3_03_live_screenshot_preview_and_json_image_export() {
     assert!(out_dir.join("image").join("0001_slotmock303.com.png").is_file());
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[tokio::test]
+async fn m3_04_smart_finder_data_to_image_and_image_to_url() {
+    use axum::{Router, routing::post};
+
+    // Tiny valid 1x1 PNG base64
+    let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let mock_fc = Router::new()
+        .route(
+            "/v2/search",
+            post(|| async {
+                axum::Json(json!({
+                    "success": true,
+                    "data": {
+                        "web": [
+                            {
+                                "url": "https://slotgacor99.example/",
+                                "title": "Slot Gacor 99 Resmi",
+                                "description": "Deposit QRIS"
+                            }
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/v2/scrape",
+            post(move || async move {
+                axum::Json(json!({
+                    "success": true,
+                    "data": {
+                        "markdown": "# Slot Gacor 99\nMaxwin Toto Macau",
+                        "links": ["https://slotgacor99.example/promo"],
+                        "screenshot": format!("data:image/png;base64,{tiny_png_b64}"),
+                        "metadata": {
+                            "title": "Slot Gacor 99",
+                            "statusCode": 200
+                        }
+                    }
+                }))
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_fc).await;
+    });
+
+    let app = build_router(AppState::from_env().with_firecrawl_base(format!("http://{addr}")));
+
+    // 1. Mode A: Data -> Image & URL
+    let find_img_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/smart/find-image")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "query": "Slot Gacor 99",
+                        "api_key": "fc-test-mock-key",
+                        "add_to_records": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(find_img_resp.status(), StatusCode::OK);
+    let find_img_json = body_json(find_img_resp).await;
+    assert_eq!(find_img_json["ok"], true);
+    assert_eq!(find_img_json["seed_domain"], "slotgacor99.example");
+    assert_eq!(find_img_json["source_stage"], "firecrawl_scrape");
+    assert_eq!(find_img_json["index"], 1);
+    assert!(
+        find_img_json["submission"]["dossier_data"]["bukti_aktif"]["screenshot_utama"]["file_path"]
+            .as_str()
+            .unwrap()
+            .starts_with("image/0001_")
+    );
+
+    // Fetch live PNG preview from /api/records/1/screenshot
+    let ss_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/records/1/screenshot")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ss_get.status(), StatusCode::OK);
+    let png_bytes = ss_get.into_body().collect().await.unwrap().to_bytes().to_vec();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 2. Mode B: Image -> URL & Full JSON
+    let boundary = "----H303SmartImgBoundary";
+    let mut multipart = Vec::new();
+    multipart.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"hint_query\"\r\n\r\nSlot Gacor 99\r\n"
+        )
+        .as_bytes(),
+    );
+    multipart.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"api_key\"\r\n\r\nfc-test-mock-key\r\n"
+        )
+        .as_bytes(),
+    );
+    multipart.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"bukti_slotgacor.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    multipart.extend_from_slice(&png_bytes);
+    multipart.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let find_url_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/smart/find-url-from-image")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(find_url_resp.status(), StatusCode::OK);
+    let find_url_json = body_json(find_url_resp).await;
+    assert_eq!(find_url_json["ok"], true);
+    assert_eq!(find_url_json["index"], 2);
+    assert_eq!(
+        find_url_json["analysis"]["best_match"]["seed_domain"],
+        "slotgacor99.example"
+    );
+
+    // 3. Batch enrich missing images when uploaded CSV record lacks image
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/csv/upload")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "csv": "link,kategori_asal\nhttps://slotgacor99.example/,Judi Online (Judol)\n"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let run_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/run-check")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "mode": "offline_csv", "selection": "all", "include_synthetic": true })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run_resp.status(), StatusCode::OK);
+
+    let enrich_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/smart/enrich-missing-images")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "limit": 5, "api_key": "fc-test-mock-key" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enrich_resp.status(), StatusCode::OK);
+    let enrich_json = body_json(enrich_resp).await;
+    assert_eq!(enrich_json["attempted"], 1);
+    assert_eq!(enrich_json["succeeded"], 1);
+}
+
+#[tokio::test]
+async fn m3_05_live_inspect_detects_active_down_and_transition() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::{Router, response::Html, routing::get};
+    use hackathon_303_app::osint::OsintConfig;
+
+    let toggle = Arc::new(AtomicBool::new(true));
+    let toggle_srv = Arc::clone(&toggle);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let mock_sites = Router::new()
+        .route(
+            "/target/live-site.example/",
+            get(move || {
+                let up = toggle_srv.load(Ordering::Relaxed);
+                async move {
+                    if up {
+                        (StatusCode::OK, Html("<html><body>Site Alive</body></html>"))
+                    } else {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Html("<html><body>Site Went Down</body></html>"),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/target/blocked-site.example/",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Html("<html><body>Situs diblokir TrustPositif Kominfo</body></html>"),
+                )
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_sites).await;
+    });
+
+    let osint_cfg =
+        OsintConfig::with_mock_endpoints(None, None, Some(format!("http://{addr}/target")));
+    let app = build_router(AppState::from_env().with_osint_config(osint_cfg));
+
+    let csv_payload = concat!(
+        "link,kategori_asal\n",
+        "https://live-site.example/,Judi Online (Judol)\n",
+        "https://blocked-site.example/,Judi Online (Judol)\n"
+    );
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/csv/upload")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "csv": csv_payload }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+
+    let run_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/run-check")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "mode": "offline_csv", "selection": "all", "include_synthetic": true })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run_resp.status(), StatusCode::OK);
+
+    // Sweep 1: live-site.example -> Aktif, blocked-site.example -> Diblokir
+    let s1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/live-inspect/scan-now")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "concurrency": 8 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s1.status(), StatusCode::OK);
+    let s1_json = body_json(s1).await;
+    assert_eq!(s1_json["counts"]["aktif"], 1);
+    assert_eq!(s1_json["counts"]["diblokir"], 1);
+    assert_eq!(s1_json["counts"]["baru_mati"], 0);
+
+    // Toggle live-site.example down & run Sweep 2
+    toggle.store(false, Ordering::Relaxed);
+    let s2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/live-inspect/scan-now")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "concurrency": 8 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s2.status(), StatusCode::OK);
+    let s2_json = body_json(s2).await;
+    assert_eq!(s2_json["counts"]["down"], 1);
+    assert_eq!(s2_json["counts"]["baru_mati"], 1);
+
+    // Verify filter ?live_status=baru_mati returns only live-site.example
+    let list_baru = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/records?live_status=baru_mati")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_baru.status(), StatusCode::OK);
+    let list_json = body_json(list_baru).await;
+    assert_eq!(list_json["total"], 1);
+    assert_eq!(list_json["items"][0]["seed_domain"], "live-site.example");
+    assert_eq!(list_json["items"][0]["went_down"], true);
+
+    // Verify JSON field status_efek_setelah_tindakan synced
+    let detail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/records/1/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let detail_json = body_json(detail_resp).await;
+    assert_eq!(
+        detail_json["submission"]["dossier_data"]["tindakan_dan_status_down"]
+            ["status_efek_setelah_tindakan"]["is_down_atau_nxdomain"],
+        true
+    );
+
+    // Start & Stop background auto-refresh cleanly
+    let start_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/live-inspect/start")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "interval_sec": 1, "concurrency": 16 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let start_json = body_json(start_resp).await;
+    assert_eq!(start_json["running"], true);
+    assert_eq!(start_json["interval_sec"], 1);
+
+    let stop_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/live-inspect/stop")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status(), StatusCode::OK);
+    let stop_json = body_json(stop_resp).await;
+    assert_eq!(stop_json["running"], false);
+}

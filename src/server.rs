@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -14,22 +17,30 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 
-use crate::classifier::{ClassifiedRecord, TierCounts, classify_records};
+use crate::classifier::{ClassifiedRecord, TierCounts, classify_offline_csv, classify_records};
 use crate::csv_ingest::{CsvIngestError, load_csv_file, parse_csv_bytes};
 use crate::filter::filter_rows;
-use crate::models::{
-    CheckMode, FilterOptions, IngestedCsv, IntentBucket, ItemCodeCatalog, MasterSubmission,
-    SecurityTier, SelectionSpec,
+use crate::live_inspect::{
+    DEFAULT_PROBE_TIMEOUT_MS, LiveInspectSummary, LiveMonitorController, LiveRecordState,
+    LiveStatus, LiveStatusCounts, apply_probe_to_state, build_live_probe_client, probe_single_site,
 };
-use crate::normalize::is_valid_seed_domain_str;
+use crate::models::{
+    CheckMode, FilterOptions, FilteredRecord, IngestedCsv, IntentBucket, ItemCodeCatalog,
+    MasterSubmission, NormalizedRecord, RawCsvRow, SecurityTier, SelectionSpec,
+};
+use crate::normalize::{is_valid_seed_domain_str, normalize_rows};
 use crate::osint::OsintConfig;
 use crate::safety::enforce_r4_submission_invariants;
 use crate::screenshot::{
     ScreenshotConfig, capture_url_screenshot, resolve_browser_target_url,
 };
+use crate::smart_finder::{
+    FirecrawlConfig, detect_image_mime, extension_for_mime, find_image_for_data, find_url_for_image,
+};
 use crate::template::{
-    ExportBundleItem, PackageLayout, bundle_base_stem, export_bundle_to_directory,
-    export_bundle_to_zip_bytes, resolve_selection_bounds_clamped, validate_submission,
+    ExportBundleItem, PackageLayout, build_submission_with_timestamp, bundle_base_stem,
+    current_wib_timestamp, export_bundle_to_directory, export_bundle_to_zip_bytes,
+    resolve_selection_bounds_clamped, validate_submission,
 };
 use crate::{DEFAULT_CSV_PATH, ITEM_CODES_JSON, MASTER_TEMPLATE_JSON};
 
@@ -44,7 +55,9 @@ pub struct ManagedRecord {
     pub original_tier: SecurityTier,
     pub is_edited: bool,
     pub screenshot_png: Option<Vec<u8>>,
+    pub screenshot_mime: String,
     pub screenshot_error: Option<String>,
+    pub live_state: LiveRecordState,
 }
 
 #[derive(Debug, Default)]
@@ -58,10 +71,12 @@ pub struct SessionState {
 pub struct AppState {
     pub session: Arc<RwLock<SessionState>>,
     pub osint_config: OsintConfig,
+    pub firecrawl_base: Option<String>,
     pub default_csv_path: PathBuf,
     pub item_codes: Arc<ItemCodeCatalog>,
     pub item_codes_value: Arc<Value>,
     pub template_value: Arc<Value>,
+    pub live_monitor: Arc<LiveMonitorController>,
 }
 
 impl AppState {
@@ -82,10 +97,12 @@ impl AppState {
         Self {
             session: Arc::new(RwLock::new(SessionState::default())),
             osint_config: OsintConfig::from_env(),
+            firecrawl_base: None,
             default_csv_path,
             item_codes: Arc::new(item_codes),
             item_codes_value: Arc::new(item_codes_value),
             template_value: Arc::new(template_value),
+            live_monitor: Arc::new(LiveMonitorController::new()),
         }
     }
 
@@ -94,10 +111,23 @@ impl AppState {
         self
     }
 
+    pub fn with_firecrawl_base(mut self, api_base: impl Into<String>) -> Self {
+        self.firecrawl_base = Some(api_base.into().trim_end_matches('/').to_string());
+        self
+    }
+
     pub fn with_default_csv_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.default_csv_path = path.into();
         self
     }
+}
+
+fn effective_firecrawl_config(state: &AppState, override_key: Option<&str>) -> FirecrawlConfig {
+    let mut cfg = FirecrawlConfig::resolve(override_key);
+    if let Some(base) = &state.firecrawl_base {
+        cfg.api_base = base.clone();
+    }
+    cfg
 }
 
 #[derive(Debug, Serialize)]
@@ -142,6 +172,11 @@ pub struct RecordSummaryDto {
     pub is_edited: bool,
     pub has_screenshot: bool,
     pub screenshot_error: Option<String>,
+    pub live_status: LiveStatus,
+    pub live_http_status: Option<u16>,
+    pub live_latency_ms: Option<u64>,
+    pub went_down: bool,
+    pub live_error: Option<String>,
     pub safety_flags: Vec<String>,
     pub classification_reasons: Vec<String>,
 }
@@ -156,6 +191,11 @@ impl ManagedRecord {
             is_edited: self.is_edited,
             has_screenshot: self.screenshot_png.is_some(),
             screenshot_error: self.screenshot_error.clone(),
+            live_status: self.live_state.status,
+            live_http_status: self.live_state.http_status,
+            live_latency_ms: self.live_state.latency_ms,
+            went_down: self.live_state.went_down_at.is_some(),
+            live_error: self.live_state.last_error.clone(),
             safety_flags: self.classified.safety_flags.clone(),
             classification_reasons: self.classified.classification_reasons.clone(),
         }
@@ -191,6 +231,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/records/{index}/download", get(download_record_handler))
         .route("/api/export/zip", post(export_zip_handler))
         .route("/api/export/folder", post(export_folder_handler))
+        .route("/api/smart/find-image", post(smart_find_image_handler))
+        .route(
+            "/api/smart/find-url-from-image",
+            post(smart_find_url_from_image_handler),
+        )
+        .route(
+            "/api/smart/enrich-missing-images",
+            post(smart_enrich_missing_images_handler),
+        )
+        .route("/api/live-inspect/status", get(live_inspect_status_handler))
+        .route("/api/live-inspect/scan-now", post(live_inspect_scan_now_handler))
+        .route("/api/live-inspect/start", post(live_inspect_start_handler))
+        .route("/api/live-inspect/stop", post(live_inspect_stop_handler))
         .route("/api/{*rest}", get(api_not_found).post(api_not_found).put(api_not_found))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .layer(CorsLayer::permissive())
@@ -204,6 +257,7 @@ async fn serve_index() -> Html<&'static str> {
 async fn health_handler(State(state): State<AppState>) -> Json<Value> {
     let info = crate::health_status();
     let default_csv_exists = state.default_csv_path.exists();
+    let firecrawl_configured = FirecrawlConfig::resolve(None).is_configured();
     Json(json!({
         "name": info.name,
         "version": info.version,
@@ -213,6 +267,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
         "default_csv_exists": default_csv_exists,
         "template_valid": info.template_valid,
         "item_codes_count": info.item_codes_count,
+        "firecrawl_configured": firecrawl_configured,
     }))
 }
 
@@ -298,7 +353,22 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn extract_multipart_file_bytes(body: &[u8], content_type: &str) -> Result<Vec<u8>, String> {
+struct MultipartParts {
+    file: Option<(String, Vec<u8>)>,
+    fields: HashMap<String, String>,
+}
+
+fn extract_header_attr(header_text: &str, attr_name: &str) -> Option<String> {
+    let needle = format!("{attr_name}=\"");
+    let lower = header_text.to_ascii_lowercase();
+    let idx = lower.find(&needle)?;
+    let start = idx + needle.len();
+    let rest = &header_text[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_multipart_parts(body: &[u8], content_type: &str) -> Result<MultipartParts, String> {
     let lower = content_type.to_ascii_lowercase();
     let idx = lower
         .find("boundary=")
@@ -318,7 +388,9 @@ fn extract_multipart_file_bytes(body: &[u8], content_type: &str) -> Result<Vec<u
         .ok_or_else(|| "Multipart boundary not found in body".to_string())?
         + marker.len();
 
-    let mut first_part_fallback: Option<Vec<u8>> = None;
+    let mut file_part: Option<(String, Vec<u8>)> = None;
+    let mut first_part_fallback: Option<(String, Vec<u8>)> = None;
+    let mut fields = HashMap::new();
 
     while pos < body.len() {
         if body[pos..].starts_with(b"--") {
@@ -351,20 +423,45 @@ fn extract_multipart_file_bytes(body: &[u8], content_type: &str) -> Result<Vec<u
 
         let part_bytes = body[data_start..data_end].to_vec();
         let hdr_lower = hdr_text.to_ascii_lowercase();
-        if hdr_lower.contains("name=\"file\"")
+        let field_name = extract_header_attr(&hdr_text, "name").unwrap_or_default();
+        let filename = extract_header_attr(&hdr_text, "filename");
+
+        if filename.is_some()
+            || hdr_lower.contains("name=\"file\"")
             || hdr_lower.contains("name=file")
-            || hdr_lower.contains("filename=")
+            || hdr_lower.contains("name=\"image\"")
         {
-            return Ok(part_bytes);
+            if file_part.is_none() {
+                file_part = Some((
+                    filename.unwrap_or_else(|| "upload.bin".to_string()),
+                    part_bytes.clone(),
+                ));
+            }
+        } else if !field_name.is_empty() {
+            fields.insert(
+                field_name,
+                String::from_utf8_lossy(&part_bytes).trim().to_string(),
+            );
         }
+
         if first_part_fallback.is_none() {
-            first_part_fallback = Some(part_bytes);
+            first_part_fallback = Some(("upload.bin".to_string(), part_bytes));
         }
 
         pos = data_start + next_rel + marker.len();
     }
 
-    first_part_fallback.ok_or_else(|| "No file field found in multipart upload".to_string())
+    Ok(MultipartParts {
+        file: file_part.or(first_part_fallback),
+        fields,
+    })
+}
+
+fn extract_multipart_file_bytes(body: &[u8], content_type: &str) -> Result<Vec<u8>, String> {
+    extract_multipart_parts(body, content_type)?
+        .file
+        .map(|(_, bytes)| bytes)
+        .ok_or_else(|| "No file field found in multipart upload".to_string())
 }
 
 async fn upload_csv_handler(
@@ -496,14 +593,16 @@ fn effective_osint_config(state: &AppState) -> OsintConfig {
     }
 }
 
-fn apply_screenshot_to_record(
+fn apply_image_to_record(
     rec: &mut ManagedRecord,
-    png_bytes: Vec<u8>,
+    image_bytes: Vec<u8>,
+    image_mime: &str,
     timestamp_wib: String,
     update_original: bool,
 ) {
     let stem = bundle_base_stem(rec.index, &rec.classified.submission);
-    let rel_path = format!("image/{stem}.png");
+    let ext = extension_for_mime(image_mime);
+    let rel_path = format!("image/{stem}.{ext}");
     rec.classified
         .submission
         .dossier_data
@@ -519,8 +618,18 @@ fn apply_screenshot_to_record(
     if update_original {
         rec.original_submission = rec.classified.submission.clone();
     }
-    rec.screenshot_png = Some(png_bytes);
+    rec.screenshot_png = Some(image_bytes);
+    rec.screenshot_mime = image_mime.to_string();
     rec.screenshot_error = None;
+}
+
+fn apply_screenshot_to_record(
+    rec: &mut ManagedRecord,
+    png_bytes: Vec<u8>,
+    timestamp_wib: String,
+    update_original: bool,
+) {
+    apply_image_to_record(rec, png_bytes, "image/png", timestamp_wib, update_original);
 }
 
 async fn run_check_handler(State(state): State<AppState>, body: Bytes) -> Response {
@@ -618,7 +727,9 @@ async fn run_check_handler(State(state): State<AppState>, body: Bytes) -> Respon
             original_tier: orig_tier,
             is_edited: false,
             screenshot_png: None,
+            screenshot_mime: "image/png".to_string(),
             screenshot_error: None,
+            live_state: LiveRecordState::default(),
         });
     }
 
@@ -698,10 +809,39 @@ async fn run_check_handler(State(state): State<AppState>, body: Bytes) -> Respon
         .into_response()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveStatusFilter {
+    Exact(LiveStatus),
+    BaruMati,
+}
+
+fn parse_live_status_filter(raw: Option<&str>) -> Result<Option<LiveStatusFilter>, String> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") | Some("all") => Ok(None),
+        Some("aktif") => Ok(Some(LiveStatusFilter::Exact(LiveStatus::Aktif))),
+        Some("down") => Ok(Some(LiveStatusFilter::Exact(LiveStatus::Down))),
+        Some("nxdomain") => Ok(Some(LiveStatusFilter::Exact(LiveStatus::Nxdomain))),
+        Some("diblokir") => Ok(Some(LiveStatusFilter::Exact(LiveStatus::Diblokir))),
+        Some("parked") => Ok(Some(LiveStatusFilter::Exact(LiveStatus::Parked))),
+        Some("belum_dicek") => Ok(Some(LiveStatusFilter::Exact(LiveStatus::BelumDicek))),
+        Some("baru_mati") => Ok(Some(LiveStatusFilter::BaruMati)),
+        Some(other) => Err(format!("Invalid live_status filter: {other}")),
+    }
+}
+
+fn matches_live_filter(rec: &ManagedRecord, filter: Option<LiveStatusFilter>) -> bool {
+    match filter {
+        None => true,
+        Some(LiveStatusFilter::Exact(st)) => rec.live_state.status == st,
+        Some(LiveStatusFilter::BaruMati) => rec.live_state.went_down_at.is_some(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ListRecordsQuery {
     tier: Option<String>,
     intent: Option<String>,
+    live_status: Option<String>,
     search: Option<String>,
     page: Option<usize>,
     per_page: Option<usize>,
@@ -728,6 +868,11 @@ async fn list_records_handler(
         Some(other) => return api_error(StatusCode::BAD_REQUEST, format!("Invalid intent: {other}")),
     };
 
+    let live_filter = match parse_live_status_filter(query.live_status.as_deref()) {
+        Ok(f) => f,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
+    };
+
     let search = query
         .search
         .as_deref()
@@ -750,6 +895,9 @@ async fn list_records_handler(
             if let Some(intent) = intent_filter
                 && rec.classified.filtered.intent_bucket != intent
             {
+                return false;
+            }
+            if !matches_live_filter(rec, live_filter) {
                 return false;
             }
             if !search.is_empty()
@@ -836,7 +984,9 @@ async fn get_record_screenshot_handler(
     };
 
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    let mime = HeaderValue::from_str(&rec.screenshot_mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("image/png"));
+    headers.insert(header::CONTENT_TYPE, mime);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     (StatusCode::OK, headers, png.clone()).into_response()
 }
@@ -1222,6 +1372,12 @@ async fn export_zip_handler(State(state): State<AppState>, body: Bytes) -> Respo
     }
 
     let (tier_filter, _split_by_tier, layout) = resolve_export_layout(&parsed, false);
+    let live_filter = match parse_live_status_filter(
+        parsed.get("live_status_filter").and_then(Value::as_str),
+    ) {
+        Ok(f) => f,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
+    };
 
     let session = state.session.read().await;
     let mut items: Vec<ExportBundleItem<'_>> = Vec::new();
@@ -1230,6 +1386,9 @@ async fn export_zip_handler(State(state): State<AppState>, body: Bytes) -> Respo
         if let Some(tf) = tier_filter
             && rec.classified.security_tier != tf
         {
+            continue;
+        }
+        if !matches_live_filter(rec, live_filter) {
             continue;
         }
         items.push(ExportBundleItem {
@@ -1279,14 +1438,21 @@ async fn export_folder_handler(State(state): State<AppState>, body: Bytes) -> Re
     }
 
     let (tier_filter, _split_by_tier, layout) = resolve_export_layout(&parsed, true);
+    let live_filter = match parse_live_status_filter(
+        parsed.get("live_status_filter").and_then(Value::as_str),
+    ) {
+        Ok(f) => f,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
+    };
 
     let out_dir = match parsed.get("out_dir").and_then(Value::as_str) {
         Some(custom) if !custom.trim().is_empty() => PathBuf::from(custom.trim()),
         _ => {
             let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
-            PathBuf::from(format!(
-                r"c:\Users\acer\Downloads\asetsklripsi\hackathon-303-exports\export-{stamp}"
-            ))
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("hackathon-303-exports")
+                .join(format!("export-{stamp}"))
         }
     };
 
@@ -1297,6 +1463,9 @@ async fn export_folder_handler(State(state): State<AppState>, body: Bytes) -> Re
         if let Some(tf) = tier_filter
             && rec.classified.security_tier != tf
         {
+            continue;
+        }
+        if !matches_live_filter(rec, live_filter) {
             continue;
         }
         items.push(ExportBundleItem {
@@ -1333,4 +1502,770 @@ async fn export_folder_handler(State(state): State<AppState>, body: Bytes) -> Re
             format!("Folder export failed: {err}"),
         ),
     }
+}
+
+fn build_discovered_managed_record(
+    new_index: usize,
+    seed_domain: &str,
+    observed_url: &str,
+    nama_situs: &str,
+    source_label: &str,
+    ringkasan: String,
+    keywords: &[String],
+    http_status: Option<u16>,
+    image_bytes: Option<Vec<u8>>,
+    image_mime: &str,
+    timestamp_wib: Option<String>,
+) -> ManagedRecord {
+    let raw = RawCsvRow {
+        row_number: new_index,
+        link: observed_url.to_string(),
+        bentuk_catat: if nama_situs.trim().is_empty() {
+            seed_domain.to_string()
+        } else {
+            nama_situs.trim().to_string()
+        },
+        tingkat_verifikasi: "Sedang".to_string(),
+        status_audit: "Perlu uji buka".to_string(),
+        kategori_asal: "Judi Online (Judol)".to_string(),
+        sumber_data: source_label.to_string(),
+        overlap_antrean_iqbal: String::new(),
+        alasan: ringkasan.clone(),
+        prioritas_tindak_lanjut: "Pantau & lengkapi bukti".to_string(),
+    };
+
+    let norm = normalize_rows(&[raw.clone()])
+        .into_iter()
+        .next()
+        .unwrap_or(NormalizedRecord {
+            raw: raw.clone(),
+            seed_domain: seed_domain.to_string(),
+            observed_url: observed_url.to_string(),
+            etld_plus_one: Some(seed_domain.to_string()),
+            is_valid_seed_domain: true,
+            is_synthetic_tld: false,
+            is_defacement_suspect: false,
+            is_non_clearnet: false,
+            is_ip_or_localhost: false,
+            is_missing_link: false,
+            safety_flags: Vec::new(),
+            sibling_subdomains: Vec::new(),
+            normalization_warnings: Vec::new(),
+        });
+
+    let filtered = FilteredRecord {
+        index: new_index,
+        intent_bucket: IntentBucket::JudolDirect,
+        intent_reason: format!("Smart Finder: {source_label}"),
+        record: norm,
+    };
+
+    let (tier, reasons) = classify_offline_csv(&filtered);
+    let now_ts = timestamp_wib.unwrap_or_else(current_wib_timestamp);
+    let mut sub = build_submission_with_timestamp(&filtered, Some(&now_ts));
+    sub.claims_json.found_at = Some(now_ts.clone());
+    sub.claims_json.tools_used = vec!["firecrawl".to_string(), source_label.to_string()];
+    sub.dossier_data.sampul.ringkasan = ringkasan;
+    sub.dossier_data.bukti_aktif.http_status = http_status;
+    sub.dossier_data.bukti_aktif.screenshot_utama.url_terlihat = observed_url.to_string();
+    if !keywords.is_empty() {
+        sub.dossier_data.elemen_judol.kata_kunci_promosi = keywords.to_vec();
+    }
+    enforce_r4_submission_invariants(&mut sub);
+
+    let orig_sub = sub.clone();
+    let classified = ClassifiedRecord {
+        index: new_index,
+        filtered,
+        security_tier: tier,
+        classification_reasons: reasons,
+        safety_flags: Vec::new(),
+        osint_observation: None,
+        submission: sub,
+    };
+
+    let mut rec = ManagedRecord {
+        index: new_index,
+        classified,
+        original_submission: orig_sub,
+        original_tier: tier,
+        is_edited: true,
+        screenshot_png: None,
+        screenshot_mime: image_mime.to_string(),
+        screenshot_error: None,
+        live_state: LiveRecordState::default(),
+    };
+
+    if let Some(bytes) = image_bytes {
+        apply_image_to_record(&mut rec, bytes, image_mime, now_ts, true);
+        rec.is_edited = true;
+    }
+
+    rec
+}
+
+async fn smart_find_image_handler(State(state): State<AppState>, body: Bytes) -> Response {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, format!("Invalid JSON: {err}")),
+    };
+    let Some(obj) = parsed.as_object() else {
+        return api_error(StatusCode::BAD_REQUEST, "Request body must be a JSON object");
+    };
+
+    let record_index = obj
+        .get("record_index")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let api_key_override = obj.get("api_key").and_then(Value::as_str);
+    let add_to_records = obj
+        .get("add_to_records")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let mut query_or_url = obj
+        .get("url")
+        .or_else(|| obj.get("domain"))
+        .or_else(|| obj.get("query"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut nama_situs = obj
+        .get("nama_situs")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string());
+
+    if let Some(idx) = record_index {
+        let session = state.session.read().await;
+        let Some(rec) = session.records.iter().find(|r| r.index == idx) else {
+            return api_error(StatusCode::NOT_FOUND, format!("Record {idx} not found"));
+        };
+        if query_or_url.is_empty() {
+            let obs = rec.classified.submission.internal_tracking.observed_url.trim();
+            let seed = rec.classified.submission.claims_json.seed_domain.trim();
+            query_or_url = if !obs.is_empty() {
+                obs.to_string()
+            } else {
+                seed.to_string()
+            };
+        }
+        if nama_situs.is_none() {
+            let ns = rec.classified.submission.internal_tracking.nama_situs.trim();
+            if !ns.is_empty() {
+                nama_situs = Some(ns.to_string());
+            }
+        }
+    }
+
+    if query_or_url.is_empty() && nama_situs.as_deref().unwrap_or("").is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Berikan query, domain, url, atau record_index",
+        );
+    }
+
+    let fc_cfg = effective_firecrawl_config(&state, api_key_override);
+    let osint_cfg = effective_osint_config(&state);
+
+    let res = match find_image_for_data(
+        &query_or_url,
+        nama_situs.as_deref(),
+        &fc_cfg,
+        &osint_cfg,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => return api_error(StatusCode::BAD_GATEWAY, err),
+    };
+
+    let byte_len = res.image_bytes.len();
+    let source_stage = res.source_stage.clone();
+    let resolved_url = res.resolved_url.clone();
+    let seed_domain = res.seed_domain.clone();
+    let ts = res.timestamp_wib.clone();
+
+    let mut session = state.session.write().await;
+    let target_index = if let Some(idx) = record_index {
+        let Some(pos) = session.records.iter().position(|r| r.index == idx) else {
+            return api_error(StatusCode::NOT_FOUND, format!("Record {idx} not found"));
+        };
+        let rec = &mut session.records[pos];
+        apply_image_to_record(rec, res.image_bytes, &res.image_mime, ts.clone(), false);
+        rec.is_edited = true;
+        if let Some(status) = res.http_status
+            && rec.classified.submission.dossier_data.bukti_aktif.http_status.is_none()
+        {
+            rec.classified.submission.dossier_data.bukti_aktif.http_status = Some(status);
+        }
+        if !res.keywords.is_empty()
+            && rec
+                .classified
+                .submission
+                .dossier_data
+                .elemen_judol
+                .kata_kunci_promosi
+                .is_empty()
+        {
+            rec.classified
+                .submission
+                .dossier_data
+                .elemen_judol
+                .kata_kunci_promosi = res.keywords.clone();
+        }
+        idx
+    } else if add_to_records {
+        let new_idx = session.records.iter().map(|r| r.index).max().unwrap_or(0) + 1;
+        let summary_text = format!(
+            "Ditemukan via Smart Finder ({source_stage}): {} ({})",
+            res.page_title.as_deref().unwrap_or(&seed_domain),
+            resolved_url
+        );
+        let new_rec = build_discovered_managed_record(
+            new_idx,
+            &seed_domain,
+            &resolved_url,
+            nama_situs.as_deref().unwrap_or(&seed_domain),
+            &source_stage,
+            summary_text,
+            &res.keywords,
+            res.http_status,
+            Some(res.image_bytes),
+            &res.image_mime,
+            Some(ts.clone()),
+        );
+        session.records.push(new_rec);
+        new_idx
+    } else {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "source_stage": source_stage,
+                "resolved_url": resolved_url,
+                "seed_domain": seed_domain,
+                "timestamp_wib": ts,
+                "byte_len": byte_len,
+                "candidates": res.candidates,
+                "pipeline_log": res.pipeline_log,
+            })),
+        )
+            .into_response();
+    };
+
+    let tier_counts = compute_tier_counts(&session.records);
+    let rec = session
+        .records
+        .iter()
+        .find(|r| r.index == target_index)
+        .expect("target record must exist");
+    let summary = rec.to_summary();
+    let submission = rec.classified.submission.clone();
+    let file_path = submission
+        .dossier_data
+        .bukti_aktif
+        .screenshot_utama
+        .file_path
+        .clone();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "index": target_index,
+            "source_stage": source_stage,
+            "resolved_url": resolved_url,
+            "seed_domain": seed_domain,
+            "file_path": file_path,
+            "timestamp_wib": ts,
+            "byte_len": byte_len,
+            "image_url": format!("/api/records/{target_index}/screenshot"),
+            "candidates": res.candidates,
+            "pipeline_log": res.pipeline_log,
+            "tier_counts": tier_counts,
+            "record_summary": summary,
+            "submission": submission,
+        })),
+    )
+        .into_response()
+}
+
+async fn smart_find_url_from_image_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !ct.to_ascii_lowercase().contains("multipart/form-data") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Unggah gambar menggunakan multipart/form-data",
+        );
+    }
+
+    let parts = match extract_multipart_parts(&body, ct) {
+        Ok(p) => p,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
+    };
+    let Some((filename, image_bytes)) = parts.file else {
+        return api_error(StatusCode::BAD_REQUEST, "Field file/image wajib diisi");
+    };
+    let Some(mime) = detect_image_mime(&image_bytes) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "File harus berupa gambar PNG, JPEG, atau WebP yang valid",
+        );
+    };
+
+    let hint_query = parts
+        .fields
+        .get("hint_query")
+        .or_else(|| parts.fields.get("query"))
+        .map(String::as_str);
+    let api_key_override = parts.fields.get("api_key").map(String::as_str);
+    let add_to_records = parts
+        .fields
+        .get("add_to_records")
+        .map(|v| v != "false" && v != "0")
+        .unwrap_or(true);
+
+    let fc_cfg = effective_firecrawl_config(&state, api_key_override);
+    let osint_cfg = effective_osint_config(&state);
+
+    let analysis = match find_url_for_image(
+        &image_bytes,
+        mime,
+        &filename,
+        hint_query,
+        &fc_cfg,
+        &osint_cfg,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => return api_error(StatusCode::BAD_GATEWAY, err),
+    };
+
+    let mut created_index = None;
+    let mut created_summary = None;
+    let mut created_submission = None;
+    let mut tier_counts_opt = None;
+
+    if add_to_records && let Some(best) = &analysis.best_match {
+        let mut session = state.session.write().await;
+        let new_idx = session.records.iter().map(|r| r.index).max().unwrap_or(0) + 1;
+        let summary_text = format!(
+            "Ditemukan dari gambar '{}' (OCR/Firecrawl): {} | {}",
+            filename,
+            analysis.enriched_title.as_deref().unwrap_or(&best.title),
+            best.url
+        );
+        let new_rec = build_discovered_managed_record(
+            new_idx,
+            &best.seed_domain,
+            &best.url,
+            if best.title.is_empty() {
+                &best.seed_domain
+            } else {
+                &best.title
+            },
+            "image_ocr_firecrawl",
+            summary_text,
+            &analysis.enriched_keywords,
+            analysis.enriched_http_status,
+            Some(image_bytes),
+            mime,
+            None,
+        );
+        session.records.push(new_rec);
+        tier_counts_opt = Some(compute_tier_counts(&session.records));
+        let rec = session.records.last().expect("just pushed");
+        created_index = Some(rec.index);
+        created_summary = Some(rec.to_summary());
+        created_submission = Some(rec.classified.submission.clone());
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "filename": filename,
+            "image_mime": mime,
+            "index": created_index,
+            "image_url": created_index.map(|idx| format!("/api/records/{idx}/screenshot")),
+            "analysis": analysis,
+            "tier_counts": tier_counts_opt,
+            "record_summary": created_summary,
+            "submission": created_submission,
+        })),
+    )
+        .into_response()
+}
+
+async fn smart_enrich_missing_images_handler(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Response {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(err) => return api_error(StatusCode::BAD_REQUEST, format!("Invalid JSON: {err}")),
+        }
+    };
+
+    let limit = parsed
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 25) as usize;
+    let tier_filter = match parsed.get("tier_filter").and_then(Value::as_str) {
+        None | Some("") | Some("all") => None,
+        Some(raw) => match parse_security_tier(raw) {
+            Ok(t) => Some(t),
+            Err(err) => return api_error(StatusCode::BAD_REQUEST, err),
+        },
+    };
+    let api_key_override = parsed.get("api_key").and_then(Value::as_str);
+    let fc_cfg = effective_firecrawl_config(&state, api_key_override);
+    let osint_cfg = effective_osint_config(&state);
+
+    let targets: Vec<(usize, String, String)> = {
+        let session = state.session.read().await;
+        session
+            .records
+            .iter()
+            .filter(|rec| {
+                if rec.screenshot_png.is_some() {
+                    return false;
+                }
+                if let Some(tf) = tier_filter
+                    && rec.classified.security_tier != tf
+                {
+                    return false;
+                }
+                !rec.classified
+                    .osint_observation
+                    .as_ref()
+                    .is_some_and(|o| o.nxdomain || o.ssrf_blocked || o.r4_blocked)
+            })
+            .take(limit)
+            .map(|rec| {
+                let obs = rec.classified.submission.internal_tracking.observed_url.trim();
+                let seed = rec.classified.submission.claims_json.seed_domain.trim();
+                let target = if !obs.is_empty() {
+                    obs.to_string()
+                } else {
+                    seed.to_string()
+                };
+                let name = rec.classified.submission.internal_tracking.nama_situs.clone();
+                (rec.index, target, name)
+            })
+            .collect()
+    };
+
+    if targets.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "attempted": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "results": [],
+            })),
+        )
+            .into_response();
+    }
+
+    let outcomes = stream::iter(targets)
+        .map(|(idx, target, name)| {
+            let fc = &fc_cfg;
+            let osint = &osint_cfg;
+            async move {
+                let res = find_image_for_data(&target, Some(&name), fc, osint).await;
+                (idx, res)
+            }
+        })
+        .buffer_unordered(3)
+        .collect::<Vec<_>>()
+        .await;
+
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut details = Vec::new();
+    let mut session = state.session.write().await;
+
+    for (idx, res) in outcomes {
+        match res {
+            Ok(img) => {
+                if let Some(rec) = session.records.iter_mut().find(|r| r.index == idx) {
+                    apply_image_to_record(
+                        rec,
+                        img.image_bytes,
+                        &img.image_mime,
+                        img.timestamp_wib.clone(),
+                        false,
+                    );
+                    rec.is_edited = true;
+                }
+                succeeded += 1;
+                details.push(json!({
+                    "index": idx,
+                    "ok": true,
+                    "source_stage": img.source_stage,
+                    "resolved_url": img.resolved_url,
+                }));
+            }
+            Err(err) => {
+                if let Some(rec) = session.records.iter_mut().find(|r| r.index == idx) {
+                    rec.screenshot_error = Some(err.clone());
+                }
+                failed += 1;
+                details.push(json!({
+                    "index": idx,
+                    "ok": false,
+                    "error": err,
+                }));
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "attempted": succeeded + failed,
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": details,
+        })),
+    )
+        .into_response()
+}
+
+fn compute_live_counts(records: &[ManagedRecord]) -> LiveStatusCounts {
+    let mut counts = LiveStatusCounts::default();
+    for rec in records {
+        match rec.live_state.status {
+            LiveStatus::Aktif => counts.aktif += 1,
+            LiveStatus::Down => counts.down += 1,
+            LiveStatus::Nxdomain => counts.nxdomain += 1,
+            LiveStatus::Diblokir => counts.diblokir += 1,
+            LiveStatus::Parked => counts.parked += 1,
+            LiveStatus::BelumDicek => counts.belum_dicek += 1,
+        }
+        if rec.live_state.went_down_at.is_some() {
+            counts.baru_mati += 1;
+        }
+    }
+    counts
+}
+
+async fn run_live_inspect_sweep(
+    state: &AppState,
+    concurrency: usize,
+) -> Result<LiveInspectSummary, String> {
+    let conc = concurrency.clamp(1, 128);
+    let osint_cfg = effective_osint_config(state);
+    let client = build_live_probe_client(DEFAULT_PROBE_TIMEOUT_MS)?;
+
+    let targets: Vec<(usize, String, String)> = {
+        let session = state.session.read().await;
+        session
+            .records
+            .iter()
+            .map(|r| {
+                (
+                    r.index,
+                    r.classified.submission.claims_json.seed_domain.clone(),
+                    r.classified.submission.internal_tracking.observed_url.clone(),
+                )
+            })
+            .collect()
+    };
+
+    let total_targets = targets.len();
+    {
+        let mut sum = state.live_monitor.summary.write().await;
+        sum.in_progress = true;
+        sum.total_in_sweep = total_targets;
+        sum.checked_in_sweep = 0;
+        sum.running = state.live_monitor.running.load(Ordering::Relaxed);
+        sum.interval_sec = state.live_monitor.interval_sec.load(Ordering::Relaxed);
+        sum.concurrency = conc;
+    }
+
+    let started = Instant::now();
+    let outcomes = stream::iter(targets)
+        .map(|(idx, seed, obs_url)| {
+            let client_ref = &client;
+            let cfg_ref = &osint_cfg;
+            async move {
+                let outcome = probe_single_site(client_ref, &seed, &obs_url, cfg_ref).await;
+                (idx, outcome)
+            }
+        })
+        .buffer_unordered(conc)
+        .collect::<Vec<_>>()
+        .await;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let checked_count = outcomes.len();
+
+    let counts = {
+        let mut session = state.session.write().await;
+        let mut idx_map: HashMap<usize, usize> = HashMap::with_capacity(session.records.len());
+        for (pos, rec) in session.records.iter().enumerate() {
+            idx_map.insert(rec.index, pos);
+        }
+        for (idx, outcome) in &outcomes {
+            if let Some(&pos) = idx_map.get(idx) {
+                let rec = &mut session.records[pos];
+                apply_probe_to_state(
+                    &mut rec.live_state,
+                    outcome,
+                    &mut rec.classified.submission,
+                );
+            }
+        }
+        compute_live_counts(&session.records)
+    };
+
+    let mut sum = state.live_monitor.summary.write().await;
+    sum.in_progress = false;
+    sum.sweep_count += 1;
+    sum.last_sweep_at = Some(current_wib_timestamp());
+    sum.last_sweep_duration_ms = elapsed_ms;
+    sum.checked_in_sweep = checked_count;
+    sum.total_in_sweep = total_targets;
+    sum.running = state.live_monitor.running.load(Ordering::Relaxed);
+    sum.interval_sec = state.live_monitor.interval_sec.load(Ordering::Relaxed);
+    sum.concurrency = conc;
+    sum.counts = counts;
+
+    Ok(sum.clone())
+}
+
+async fn live_inspect_status_handler(State(state): State<AppState>) -> Json<LiveInspectSummary> {
+    let counts = {
+        let session = state.session.read().await;
+        compute_live_counts(&session.records)
+    };
+    let mut sum = state.live_monitor.summary.write().await;
+    sum.running = state.live_monitor.running.load(Ordering::Relaxed);
+    sum.interval_sec = state.live_monitor.interval_sec.load(Ordering::Relaxed);
+    sum.concurrency = state.live_monitor.concurrency.load(Ordering::Relaxed);
+    sum.counts = counts;
+    Json(sum.clone())
+}
+
+async fn live_inspect_scan_now_handler(State(state): State<AppState>, body: Bytes) -> Response {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).unwrap_or(json!({}))
+    };
+    let conc = parsed
+        .get("concurrency")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(1, 128))
+        .unwrap_or_else(|| state.live_monitor.concurrency.load(Ordering::Relaxed));
+
+    match run_live_inspect_sweep(&state, conc).await {
+        Ok(sum) => (StatusCode::OK, Json(sum)).into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+async fn live_inspect_start_handler(State(state): State<AppState>, body: Bytes) -> Response {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).unwrap_or(json!({}))
+    };
+
+    let interval_sec = parsed
+        .get("interval_sec")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 300);
+    let concurrency = parsed
+        .get("concurrency")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(1, 128))
+        .unwrap_or(32);
+
+    state
+        .live_monitor
+        .interval_sec
+        .store(interval_sec, Ordering::Relaxed);
+    state
+        .live_monitor
+        .concurrency
+        .store(concurrency, Ordering::Relaxed);
+    state.live_monitor.running.store(true, Ordering::Relaxed);
+    state.live_monitor.notify.notify_waiters();
+
+    if state
+        .live_monitor
+        .loop_spawned
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                if !bg_state.live_monitor.running.load(Ordering::Relaxed) {
+                    break;
+                }
+                let conc = bg_state.live_monitor.concurrency.load(Ordering::Relaxed);
+                let _ = run_live_inspect_sweep(&bg_state, conc).await;
+                if !bg_state.live_monitor.running.load(Ordering::Relaxed) {
+                    break;
+                }
+                let wait_secs = bg_state
+                    .live_monitor
+                    .interval_sec
+                    .load(Ordering::Relaxed)
+                    .clamp(1, 300);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                    _ = bg_state.live_monitor.notify.notified() => {}
+                }
+            }
+            bg_state
+                .live_monitor
+                .loop_spawned
+                .store(false, Ordering::Release);
+            let mut sum = bg_state.live_monitor.summary.write().await;
+            sum.running = false;
+            sum.in_progress = false;
+        });
+    }
+
+    let counts = {
+        let session = state.session.read().await;
+        compute_live_counts(&session.records)
+    };
+    let mut sum = state.live_monitor.summary.write().await;
+    sum.running = true;
+    sum.interval_sec = interval_sec;
+    sum.concurrency = concurrency;
+    sum.counts = counts;
+    (StatusCode::OK, Json(sum.clone())).into_response()
+}
+
+async fn live_inspect_stop_handler(State(state): State<AppState>) -> Json<LiveInspectSummary> {
+    state.live_monitor.running.store(false, Ordering::Relaxed);
+    state.live_monitor.notify.notify_waiters();
+
+    let mut sum = state.live_monitor.summary.write().await;
+    sum.running = false;
+    Json(sum.clone())
 }

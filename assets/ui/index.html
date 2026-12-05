@@ -176,6 +176,13 @@
     .field { display: flex; flex-direction: column; gap: 4px; }
     .field input, .field select { width: 100%; }
     .badge.img { background: rgba(14, 165, 233, 0.22); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.4); }
+    .badge.live-aktif { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.45); }
+    .badge.live-down, .badge.live-nxdomain { background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.45); }
+    .badge.live-baru-mati { background: #dc2626; color: #fff; border: 1px solid #f87171; }
+    .badge.live-diblokir { background: rgba(168, 85, 247, 0.22); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.45); }
+    .badge.live-parked { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .live-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+    .live-pill { padding: 4px 10px; border-radius: 6px; font-size: 0.82rem; font-weight: 600; background: #0f172a; border: 1px solid var(--border); }
     .screenshot-box {
       background: #0f172a;
       border: 1px solid var(--border);
@@ -205,6 +212,39 @@
       font-size: 0.82rem;
       padding: 14px;
       text-align: center;
+    }
+    .smart-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 14px;
+      margin-top: 8px;
+    }
+    .smart-card {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .smart-card h3 { margin: 0 0 8px 0; font-size: 0.94rem; color: #93c5fd; }
+    .candidate-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .candidate-btn {
+      background: #1e293b;
+      border: 1px solid #475569;
+      color: #e2e8f0;
+      font-size: 0.78rem;
+      padding: 5px 9px;
+      border-radius: 6px;
+    }
+    .candidate-btn:hover { background: #334155; border-color: #38bdf8; }
+    .log-box {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: #020617;
+      border: 1px solid #1e293b;
+      font-size: 0.8rem;
+      color: #cbd5e1;
+      white-space: pre-wrap;
     }
   </style>
 </head>
@@ -261,6 +301,81 @@
       </div>
     </section>
 
+    <section class="panel" id="smart-finder-panel" data-testid="smart-finder-panel">
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">1B. Smart Finder: Data &harr; Image (Firecrawl + OCR)</h2>
+        <div class="row" style="margin:0;">
+          <span id="firecrawl-status" data-testid="firecrawl-status" class="pill">Firecrawl: Checking...</span>
+          <label for="smart-api-key">Override API Key (opsional):</label>
+          <input id="smart-api-key" data-testid="smart-api-key" type="password" placeholder="Pakai .env server jika kosong" style="width:210px;" />
+        </div>
+      </div>
+
+      <div class="smart-grid">
+        <div class="smart-card">
+          <h3>Hanya Punya Data &rarr; Carikan Image &amp; URL</h3>
+          <div class="row">
+            <input id="smart-data-query" data-testid="smart-data-query" placeholder="Nama situs / keyword / domain / URL (mis. Toto Macau atau totomacaupools.com)" style="flex:1;min-width:220px;" />
+          </div>
+          <div class="row" style="margin-bottom:0;">
+            <button id="btn-smart-find-image" data-testid="smart-find-image">Carikan Image &amp; URL</button>
+            <button id="btn-smart-enrich-batch" data-testid="smart-enrich-batch" class="secondary">Lengkapi Image Record Kosong (5)</button>
+          </div>
+        </div>
+
+        <div class="smart-card">
+          <h3>Hanya Punya Image &rarr; Carikan URL &amp; Generate JSON</h3>
+          <div class="row">
+            <input id="smart-image-file" data-testid="smart-image-file" type="file" accept="image/png,image/jpeg,image/webp" />
+          </div>
+          <div class="row" style="margin-bottom:0;">
+            <input id="smart-image-hint" data-testid="smart-image-hint" placeholder="Hint opsional (mis. nama situs / promo)" style="flex:1;min-width:180px;" />
+            <button id="btn-smart-find-url" data-testid="smart-find-url">Carikan URL dari Image</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="smart-status" data-testid="smart-status" class="status-text" style="margin-top:8px;">Siap mencari bukti gambar dari data atau mencari URL target dari gambar.</div>
+      <div id="smart-result-box" class="log-box" style="display:none;"></div>
+      <div id="smart-candidates-box" class="candidate-list"></div>
+    </section>
+
+    <section class="panel" id="live-inspect-panel" data-testid="live-inspect-panel">
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">1C. Live Inspect Monitor (Real-Time Aktif / Down / Baru Mati)</h2>
+        <span id="live-status-text" data-testid="live-status-text" class="status-text">Idle (belum berjalan)</span>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <label for="live-interval-sec">Auto-Refresh:</label>
+        <select id="live-interval-sec" data-testid="live-interval-sec">
+          <option value="1">1 detik (PC Kencang)</option>
+          <option value="5" selected>5 detik (Default)</option>
+          <option value="10">10 detik</option>
+          <option value="30">30 detik</option>
+        </select>
+
+        <label for="live-concurrency">Concurrency:</label>
+        <select id="live-concurrency" data-testid="live-concurrency">
+          <option value="16">16 paralel</option>
+          <option value="32" selected>32 paralel (Rekomendasi Linux/i7)</option>
+          <option value="64">64 paralel</option>
+          <option value="96">96 paralel</option>
+        </select>
+
+        <button id="btn-live-start" data-testid="live-start">Mulai Auto-Refresh</button>
+        <button id="btn-live-stop" data-testid="live-stop" class="danger">Stop</button>
+        <button id="btn-live-scan-now" data-testid="live-scan-now" class="secondary">Scan Sekarang</button>
+      </div>
+      <div class="live-pills">
+        <span class="live-pill">Aktif: <strong id="live-cnt-aktif">0</strong></span>
+        <span class="live-pill">Down: <strong id="live-cnt-down">0</strong></span>
+        <span class="live-pill">Baru Mati!: <strong id="live-cnt-baru-mati">0</strong></span>
+        <span class="live-pill">Diblokir: <strong id="live-cnt-diblokir">0</strong></span>
+        <span class="live-pill">NXDOMAIN: <strong id="live-cnt-nxdomain">0</strong></span>
+        <span class="live-pill">Parked: <strong id="live-cnt-parked">0</strong></span>
+      </div>
+    </section>
+
     <section class="panel">
       <h2>2. 3 Output Tingkat Keamanan & Ekspor Batch</h2>
       <div class="cards">
@@ -284,6 +399,15 @@
         <button class="tab" data-tier="keamanan_sedang" data-testid="tab-sedang">keamanan sedang (<span id="cnt-sedang">0</span>)</button>
         <button class="tab" data-tier="keamanan_lemah" data-testid="tab-lemah">keamanan lemah (<span id="cnt-lemah">0</span>)</button>
         <input id="search-input" data-testid="search-input" placeholder="Search domain..." />
+        <select id="live-status-filter" data-testid="live-status-filter">
+          <option value="all">Semua Live Status</option>
+          <option value="aktif">Live: Aktif</option>
+          <option value="down">Live: Down</option>
+          <option value="baru_mati">Live: Baru Mati!</option>
+          <option value="diblokir">Live: Diblokir</option>
+          <option value="nxdomain">Live: NXDOMAIN</option>
+          <option value="parked">Live: Parked</option>
+        </select>
         <label><input id="split-by-tier" data-testid="split-by-tier" type="checkbox" /> Split by tier (3 folder di ZIP)</label>
         <label><input id="opt-folder-json-image" data-testid="folder-json-image" type="checkbox" checked /> Format Folder json/ &amp; image/</label>
         <button id="btn-export-zip" data-testid="export-zip">Export ZIP</button>
@@ -343,6 +467,7 @@
               <strong>Pratinjau Gambar Target (Screenshot)</strong>
               <div class="row" style="margin-bottom:0;">
                 <button id="btn-capture-screenshot" data-testid="capture-screenshot" class="secondary">Capture Screenshot Target Ini</button>
+                <button id="btn-smart-record-image" data-testid="smart-record-image" class="secondary">Cari Image (Firecrawl/Auto)</button>
               </div>
             </div>
             <div id="screenshot-status" data-testid="screenshot-status" class="status-text">Pilih record lalu klik "Capture Screenshot Target Ini".</div>
@@ -448,6 +573,8 @@
         per_page: String(perPage),
       });
       if (activeTier !== 'all') q.set('tier', activeTier);
+      const liveFilter = document.getElementById('live-status-filter')?.value || 'all';
+      if (liveFilter !== 'all') q.set('live_status', liveFilter);
       const search = document.getElementById('search-input').value.trim();
       if (search) q.set('search', search);
 
@@ -504,6 +631,20 @@
           imgBadge.className = 'badge img';
           imgBadge.textContent = 'IMG';
           right.appendChild(imgBadge);
+        }
+        if (rec.live_status && rec.live_status !== 'belum_dicek') {
+          const liveBadge = document.createElement('span');
+          liveBadge.className = 'badge live-' + rec.live_status;
+          const httpTag = rec.live_http_status ? ' ' + rec.live_http_status : '';
+          const latTag = rec.live_latency_ms !== null && rec.live_latency_ms !== undefined ? ' • ' + rec.live_latency_ms + 'ms' : '';
+          liveBadge.textContent = rec.live_status.toUpperCase() + httpTag + latTag;
+          right.appendChild(liveBadge);
+        }
+        if (rec.went_down) {
+          const downBadge = document.createElement('span');
+          downBadge.className = 'badge live-baru-mati';
+          downBadge.textContent = 'BARU MATI!';
+          right.appendChild(downBadge);
         }
         for (const flag of rec.safety_flags || []) {
           const flBadge = document.createElement('span');
@@ -796,11 +937,13 @@
       try {
         const split = document.getElementById('split-by-tier').checked;
         const useFolders = document.getElementById('opt-folder-json-image').checked;
+        const liveFilter = document.getElementById('live-status-filter')?.value || 'all';
         const r = await api('/api/export/zip', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             tier_filter: activeTier,
+            live_status_filter: liveFilter,
             split_by_tier: split,
             package_layout: useFolders ? 'json_and_image' : 'legacy',
           }),
@@ -825,11 +968,13 @@
         statusEl.textContent = 'Menyimpan folder json/ & image/ ke disk...';
         statusEl.className = 'status-text';
         const split = document.getElementById('split-by-tier').checked;
+        const liveFilter = document.getElementById('live-status-filter')?.value || 'all';
         const r = await api('/api/export/folder', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             tier_filter: activeTier,
+            live_status_filter: liveFilter,
             split_by_tier: split,
             package_layout: 'json_and_image',
           }),
@@ -845,6 +990,268 @@
     });
 
     initItemCodes().catch(console.error);
+
+    async function initFirecrawlHealth() {
+      try {
+        const r = await api('/api/health');
+        const h = await r.json();
+        const badge = document.getElementById('firecrawl-status');
+        badge.textContent = h.firecrawl_configured
+          ? 'Firecrawl API: Aktif (.env)'
+          : 'Firecrawl API: Belum diset';
+      } catch (_) {}
+    }
+
+    function getOptionalApiKey() {
+      const v = document.getElementById('smart-api-key').value.trim();
+      return v.length > 0 ? v : null;
+    }
+
+    function renderSmartResult(text, candidates = [], isError = false) {
+      const st = document.getElementById('smart-status');
+      const box = document.getElementById('smart-result-box');
+      const candBox = document.getElementById('smart-candidates-box');
+      st.className = 'status-text ' + (isError ? 'status-error' : 'status-ok');
+      box.style.display = text ? 'block' : 'none';
+      box.textContent = text || '';
+      candBox.innerHTML = '';
+
+      for (const c of candidates || []) {
+        const btn = document.createElement('button');
+        btn.className = 'candidate-btn';
+        btn.textContent = (c.seed_domain || c.url) + ' [' + c.source + ']';
+        btn.title = c.url;
+        btn.addEventListener('click', () => runSmartFindImage({ url: c.url, nama_situs: c.title || c.seed_domain }));
+        candBox.appendChild(btn);
+      }
+    }
+
+    async function runSmartFindImage(opts = {}) {
+      const statusEl = document.getElementById('smart-status');
+      try {
+        const q = (opts.url || document.getElementById('smart-data-query').value).trim();
+        if (!q && !opts.record_index) {
+          renderSmartResult('Masukkan query, nama situs, atau URL terlebih dahulu.', [], true);
+          return;
+        }
+        statusEl.textContent = 'Mencari URL & gambar target via Firecrawl / Browser...';
+        statusEl.className = 'status-text';
+        const payload = {
+          query: opts.url ? undefined : q,
+          url: opts.url || undefined,
+          nama_situs: opts.nama_situs || undefined,
+          record_index: opts.record_index || undefined,
+          api_key: getOptionalApiKey(),
+          add_to_records: true,
+        };
+        const r = await api('/api/smart/find-image', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await r.json();
+        if (data.tier_counts) updateTierCounts(data.tier_counts);
+        statusEl.textContent =
+          'Berhasil: ' + data.seed_domain + ' (' + data.source_stage + ', ' + data.byte_len + ' bytes)';
+        renderSmartResult(
+          (data.pipeline_log || []).join('\n'),
+          data.candidates || [],
+          false
+        );
+        await loadRecords();
+        if (data.index) {
+          await openEditor(data.index);
+        }
+      } catch (err) {
+        statusEl.textContent = 'Gagal Smart Find Image: ' + err.message;
+        renderSmartResult(err.message, [], true);
+      }
+    }
+
+    document.getElementById('btn-smart-find-image').addEventListener('click', () => runSmartFindImage());
+
+    document.getElementById('btn-smart-record-image').addEventListener('click', () => {
+      if (activeIndex === null) return;
+      runSmartFindImage({ record_index: activeIndex });
+    });
+
+    document.getElementById('btn-smart-enrich-batch').addEventListener('click', async () => {
+      const statusEl = document.getElementById('smart-status');
+      try {
+        statusEl.textContent = 'Melengkapi gambar untuk record yang belum memiliki screenshot (maks 5)...';
+        statusEl.className = 'status-text';
+        const r = await api('/api/smart/enrich-missing-images', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            limit: 5,
+            tier_filter: activeTier,
+            api_key: getOptionalApiKey(),
+          }),
+        });
+        const data = await r.json();
+        statusEl.textContent =
+          'Selesai melengkapi: ' + data.succeeded + ' berhasil, ' + data.failed + ' gagal (dari ' + data.attempted + ')';
+        renderSmartResult(JSON.stringify(data.results || [], null, 2), [], false);
+        await loadRecords();
+        if (activeIndex !== null) {
+          await openEditor(activeIndex);
+        }
+      } catch (err) {
+        statusEl.textContent = 'Gagal batch enrich: ' + err.message;
+        renderSmartResult(err.message, [], true);
+      }
+    });
+
+    document.getElementById('btn-smart-find-url').addEventListener('click', async () => {
+      const statusEl = document.getElementById('smart-status');
+      const file = document.getElementById('smart-image-file').files?.[0];
+      if (!file) {
+        renderSmartResult('Pilih file gambar (PNG/JPEG/WebP) terlebih dahulu.', [], true);
+        return;
+      }
+      try {
+        statusEl.textContent = 'Membaca teks gambar (OCR) & mencari URL via Firecrawl...';
+        statusEl.className = 'status-text';
+        const fd = new FormData();
+        fd.append('file', file);
+        const hint = document.getElementById('smart-image-hint').value.trim();
+        if (hint) fd.append('hint_query', hint);
+        const key = getOptionalApiKey();
+        if (key) fd.append('api_key', key);
+        fd.append('add_to_records', 'true');
+
+        const r = await api('/api/smart/find-url-from-image', {
+          method: 'POST',
+          body: fd,
+        });
+        const data = await r.json();
+        if (data.tier_counts) updateTierCounts(data.tier_counts);
+
+        const a = data.analysis || {};
+        const bestLabel = a.best_match ? a.best_match.url : 'Belum ditemukan URL';
+        statusEl.textContent = 'Hasil Image -> URL: ' + bestLabel;
+        const details = [
+          '=== Pipeline Log ===',
+          ...(a.pipeline_log || []),
+          '',
+          '=== OCR Text ===',
+          a.ocr_text || '(kosong)',
+          '',
+          '=== Domain Terdeteksi ===',
+          (a.extracted_domains || []).join(', ') || '(tidak ada)',
+        ].join('\n');
+        renderSmartResult(details, a.candidates || [], false);
+
+        await loadRecords();
+        if (data.index) {
+          await openEditor(data.index);
+        }
+      } catch (err) {
+        statusEl.textContent = 'Gagal mencari URL dari gambar: ' + err.message;
+        renderSmartResult(err.message, [], true);
+      }
+    });
+
+    initFirecrawlHealth();
+
+    let livePollTimer = null;
+    let lastSweepCount = 0;
+
+    function updateLiveSummaryUi(sum) {
+      if (!sum) return;
+      const c = sum.counts || {};
+      document.getElementById('live-cnt-aktif').textContent = String(c.aktif || 0);
+      document.getElementById('live-cnt-down').textContent = String(c.down || 0);
+      document.getElementById('live-cnt-baru-mati').textContent = String(c.baru_mati || 0);
+      document.getElementById('live-cnt-diblokir').textContent = String(c.diblokir || 0);
+      document.getElementById('live-cnt-nxdomain').textContent = String(c.nxdomain || 0);
+      document.getElementById('live-cnt-parked').textContent = String(c.parked || 0);
+
+      const stEl = document.getElementById('live-status-text');
+      const stateLabel = sum.running
+        ? 'AUTO-REFRESH TIAP ' + sum.interval_sec + 's (' + sum.concurrency + ' paralel)'
+        : (sum.in_progress ? 'Scanning...' : 'Idle');
+      const sweepInfo = sum.sweep_count > 0
+        ? ' | Sweep #' + sum.sweep_count + ' (' + sum.checked_in_sweep + ' situs, ' + sum.last_sweep_duration_ms + 'ms)'
+        : '';
+      stEl.textContent = stateLabel + sweepInfo;
+      stEl.className = 'status-text ' + (sum.running ? 'status-ok' : '');
+    }
+
+    function ensureLivePolling(running) {
+      if (running && !livePollTimer) {
+        livePollTimer = setInterval(async () => {
+          try {
+            const r = await api('/api/live-inspect/status');
+            const sum = await r.json();
+            updateLiveSummaryUi(sum);
+            if (sum.sweep_count !== lastSweepCount) {
+              lastSweepCount = sum.sweep_count;
+              await loadRecords();
+            }
+            if (!sum.running && !sum.in_progress) {
+              clearInterval(livePollTimer);
+              livePollTimer = null;
+            }
+          } catch (_) {}
+        }, 1000);
+      } else if (!running && livePollTimer) {
+        clearInterval(livePollTimer);
+        livePollTimer = null;
+      }
+    }
+
+    document.getElementById('live-status-filter').addEventListener('change', () => {
+      currentPage = 1;
+      loadRecords().catch(console.error);
+    });
+
+    document.getElementById('btn-live-scan-now').addEventListener('click', async () => {
+      try {
+        document.getElementById('live-status-text').textContent = 'Menjalankan scan seluruh situs...';
+        const conc = Number(document.getElementById('live-concurrency').value || '32');
+        const r = await api('/api/live-inspect/scan-now', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ concurrency: conc }),
+        });
+        const sum = await r.json();
+        lastSweepCount = sum.sweep_count;
+        updateLiveSummaryUi(sum);
+        await loadRecords();
+      } catch (err) {
+        document.getElementById('live-status-text').textContent = 'Scan error: ' + err.message;
+      }
+    });
+
+    document.getElementById('btn-live-start').addEventListener('click', async () => {
+      try {
+        const intervalSec = Number(document.getElementById('live-interval-sec').value || '5');
+        const conc = Number(document.getElementById('live-concurrency').value || '32');
+        const r = await api('/api/live-inspect/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ interval_sec: intervalSec, concurrency: conc }),
+        });
+        const sum = await r.json();
+        updateLiveSummaryUi(sum);
+        ensureLivePolling(true);
+      } catch (err) {
+        document.getElementById('live-status-text').textContent = 'Start error: ' + err.message;
+      }
+    });
+
+    document.getElementById('btn-live-stop').addEventListener('click', async () => {
+      try {
+        const r = await api('/api/live-inspect/stop', { method: 'POST' });
+        const sum = await r.json();
+        updateLiveSummaryUi(sum);
+        ensureLivePolling(false);
+      } catch (err) {
+        document.getElementById('live-status-text').textContent = 'Stop error: ' + err.message;
+      }
+    });
   })();
   </script>
 </body>

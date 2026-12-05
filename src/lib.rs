@@ -6,12 +6,14 @@ use serde_json::Value;
 pub mod classifier;
 pub mod csv_ingest;
 pub mod filter;
+pub mod live_inspect;
 pub mod models;
 pub mod normalize;
 pub mod osint;
 pub mod safety;
 pub mod screenshot;
 pub mod server;
+pub mod smart_finder;
 pub mod template;
 
 pub const MASTER_TEMPLATE_JSON: &str =

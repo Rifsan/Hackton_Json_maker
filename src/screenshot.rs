@@ -67,6 +67,7 @@ pub fn find_browser_binary() -> Option<PathBuf> {
             "/usr/bin/google-chrome",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
+            "/snap/bin/chromium",
             "/usr/bin/microsoft-edge",
         ] {
             candidates.push(PathBuf::from(p));
