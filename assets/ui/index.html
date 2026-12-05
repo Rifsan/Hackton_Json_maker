@@ -410,6 +410,13 @@
         </select>
         <label><input id="split-by-tier" data-testid="split-by-tier" type="checkbox" /> Split by tier (3 folder di ZIP)</label>
         <label><input id="opt-folder-json-image" data-testid="folder-json-image" type="checkbox" checked /> Format Folder json/ &amp; image/</label>
+        <select id="export-package-layout" data-testid="export-package-layout">
+          <option value="panitia_bulk" selected>Format Panitia: 1 Folder json/ (&lt;domain&gt;.json) + 1 Bulk image/ (&lt;domain&gt;.png/.jpg)</option>
+          <option value="json_and_image">Layout: Folder json/ &amp; image/ (Skema Master)</option>
+          <option value="per_link_folder">Layout: 1 Folder = 1 Link Ilegal (dossier+claims+PNG)</option>
+          <option value="legacy">Layout: JSON Only</option>
+        </select>
+        <button id="btn-apply-playbook" data-testid="apply-playbook" class="secondary">Stamp Playbook DeepSeek AI</button>
         <button id="btn-export-zip" data-testid="export-zip">Export ZIP</button>
         <button id="btn-export-folder" data-testid="export-folder" class="secondary">Export Folder ke Disk</button>
       </div>
@@ -468,6 +475,7 @@
               <div class="row" style="margin-bottom:0;">
                 <button id="btn-capture-screenshot" data-testid="capture-screenshot" class="secondary">Capture Screenshot Target Ini</button>
                 <button id="btn-smart-record-image" data-testid="smart-record-image" class="secondary">Cari Image (Firecrawl/Auto)</button>
+                <button id="btn-netra-analyze" data-testid="netra-analyze" class="secondary">Analisis Netra DeepSeek</button>
               </div>
             </div>
             <div id="screenshot-status" data-testid="screenshot-status" class="status-text">Pilih record lalu klik "Capture Screenshot Target Ini".</div>
@@ -933,10 +941,19 @@
       }
     });
 
+    function resolveSelectedPackageLayout(defaultLayout) {
+      const sel = document.getElementById('export-package-layout')?.value;
+      const useFolders = document.getElementById('opt-folder-json-image').checked;
+      if (sel === 'panitia_bulk') return 'panitia_bulk';
+      if (sel === 'per_link_folder') return 'per_link_folder';
+      if (sel === 'legacy' || !useFolders) return 'legacy';
+      return defaultLayout;
+    }
+
     document.getElementById('btn-export-zip').addEventListener('click', async () => {
       try {
         const split = document.getElementById('split-by-tier').checked;
-        const useFolders = document.getElementById('opt-folder-json-image').checked;
+        const pkgLayout = resolveSelectedPackageLayout('json_and_image');
         const liveFilter = document.getElementById('live-status-filter')?.value || 'all';
         const r = await api('/api/export/zip', {
           method: 'POST',
@@ -945,7 +962,7 @@
             tier_filter: activeTier,
             live_status_filter: liveFilter,
             split_by_tier: split,
-            package_layout: useFolders ? 'json_and_image' : 'legacy',
+            package_layout: pkgLayout,
           }),
         });
         const blob = await r.blob();
@@ -965,9 +982,10 @@
     document.getElementById('btn-export-folder').addEventListener('click', async () => {
       const statusEl = document.getElementById('export-folder-status');
       try {
-        statusEl.textContent = 'Menyimpan folder json/ & image/ ke disk...';
+        statusEl.textContent = 'Menyimpan folder hasil ekspor ke disk...';
         statusEl.className = 'status-text';
         const split = document.getElementById('split-by-tier').checked;
+        const pkgLayout = resolveSelectedPackageLayout('json_and_image');
         const liveFilter = document.getElementById('live-status-filter')?.value || 'all';
         const r = await api('/api/export/folder', {
           method: 'POST',
@@ -976,7 +994,7 @@
             tier_filter: activeTier,
             live_status_filter: liveFilter,
             split_by_tier: split,
-            package_layout: 'json_and_image',
+            package_layout: pkgLayout,
           }),
         });
         const data = await r.json();
@@ -989,6 +1007,44 @@
       }
     });
 
+    document.getElementById('btn-apply-playbook').addEventListener('click', async () => {
+      const statusEl = document.getElementById('export-folder-status');
+      try {
+        const r = await api('/api/ai/apply-playbook', { method: 'POST' });
+        const d = await r.json();
+        statusEl.textContent = 'Playbook DeepSeek ai_used diterapkan: ' + d.updated_records + '/' + d.total_records + ' record.';
+        statusEl.className = 'status-text status-ok';
+        if (activeIndex !== null) await selectRecord(activeIndex);
+      } catch (err) {
+        statusEl.textContent = 'Gagal stamp Playbook: ' + err.message;
+        statusEl.className = 'status-text status-error';
+      }
+    });
+
+    document.getElementById('btn-netra-analyze').addEventListener('click', async () => {
+      if (activeIndex === null) {
+        setEditorStatus('Pilih record terlebih dahulu.', true);
+        return;
+      }
+      try {
+        setEditorStatus('Menjalankan analisis Netra DeepSeek pada record #' + activeIndex + '...');
+        const r = await api('/api/ai/analyze/' + activeIndex, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ allow_queue_fallback: true }),
+        });
+        const d = await r.json();
+        await selectRecord(activeIndex);
+        setEditorStatus(
+          d.netra_live
+            ? 'Netra DeepSeek LIVE selesai (ai_used terisi).'
+            : 'Playbook DeepSeek ai_used distamp (Netra antrean penuh: ' + (d.warning || 'fallback') + ').'
+        );
+      } catch (err) {
+        setEditorStatus('Netra error: ' + err.message, true);
+      }
+    });
+
     initItemCodes().catch(console.error);
 
     async function initFirecrawlHealth() {
@@ -996,9 +1052,9 @@
         const r = await api('/api/health');
         const h = await r.json();
         const badge = document.getElementById('firecrawl-status');
-        badge.textContent = h.firecrawl_configured
-          ? 'Firecrawl API: Aktif (.env)'
-          : 'Firecrawl API: Belum diset';
+        const fc = h.firecrawl_configured ? 'Firecrawl: Aktif' : 'Firecrawl: Off';
+        const nt = h.netra_configured ? 'Netra DeepSeek: Aktif' : 'Netra DeepSeek: Off';
+        badge.textContent = fc + ' | ' + nt;
       } catch (_) {}
     }
 

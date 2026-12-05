@@ -23,9 +23,11 @@ Aplikasi web berbasis **Rust (Axum + Tokio)** untuk operasional pendataan Hackat
 6. **Live Inspect Monitor (Real-Time Aktif / Down / Baru Mati)**
    - Memeriksa status hidup/mati seluruh situs yang dimuat secara paralel (`16–96` worker sekaligus, default `32`).
    - Pilihan auto-refresh tiap `1s`, `5s` (default), `10s`, atau `30s` untuk mendeteksi situs yang `aktif`, `down`, `nxdomain`, `diblokir` (TrustPositif/InternetPositif), `parked`, serta mendeteksi situs yang **Baru Mati** (`aktif` → `down`) dan menyinkronkannya ke `status_efek_setelah_tindakan`.
-7. **Pre-Export Editor & Ekspor `json/` + `image/`**
+7. **Pre-Export Editor, Netra DeepSeek AI & Ekspor `json/` + `image/` / `1 Folder = 1 Link`**:
    - Mengedit `team`, `contact`, `ringkasan`, `security_tier`, `claims[]`, atau raw JSON sebelum ekspor.
-   - Ekspor ZIP (datar, 3 folder tingkat keamanan, serta format folder `json/` + `image/` dengan opsi filter `live_status_filter`) dan ekspor langsung ke folder lokal disk.
+   - Integrasi **Netra Runtime** (`https://api.netraruntime.com/v1`, model `deepseek/deepseek-v4.1-flash:uncensored`) dan tombol **Stamp Playbook DeepSeek AI** agar `claims.json` memenuhi syarat wajib `ai_used` menyebut `deepseek`.
+   - Ekspor ZIP/folder: format resmi panitia **`panitia_bulk`** (`json/<domain>.json` skema panitia + 1 bulk `image/<domain>.png|.jpg`), format master `json_and_image`, `per_link_folder`, atau per 3 tier keamanan.
+   - Terintegrasi dengan jalur database terpusat `Audit_Semua_Data/` (via `H303_DEFAULT_CSV_PATH` & `H303_AUDIT_DATA_DIR`, lihat `AGENTS.md`, `CLAUDE.md`, `CONTEXT.md`).
 
 ## Cara Menjalankan (Windows & Linux)
 

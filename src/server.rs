@@ -28,6 +28,9 @@ use crate::models::{
     CheckMode, FilterOptions, FilteredRecord, IngestedCsv, IntentBucket, ItemCodeCatalog,
     MasterSubmission, NormalizedRecord, RawCsvRow, SecurityTier, SelectionSpec,
 };
+use crate::netra_ai::{
+    NetraConfig, PLAYBOOK_AI_USED_LABEL, analyze_record_with_netra, ensure_playbook_ai_used,
+};
 use crate::normalize::{is_valid_seed_domain_str, normalize_rows};
 use crate::osint::OsintConfig;
 use crate::safety::enforce_r4_submission_invariants;
@@ -42,7 +45,9 @@ use crate::template::{
     current_wib_timestamp, export_bundle_to_directory, export_bundle_to_zip_bytes,
     resolve_selection_bounds_clamped, validate_submission,
 };
-use crate::{DEFAULT_CSV_PATH, ITEM_CODES_JSON, MASTER_TEMPLATE_JSON};
+use crate::{
+    ITEM_CODES_JSON, MASTER_TEMPLATE_JSON, resolve_audit_data_dir, resolve_default_csv_path,
+};
 
 pub const UI_INDEX_HTML: &str = include_str!("../assets/ui/index.html");
 const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
@@ -72,7 +77,9 @@ pub struct AppState {
     pub session: Arc<RwLock<SessionState>>,
     pub osint_config: OsintConfig,
     pub firecrawl_base: Option<String>,
+    pub netra_base: Option<String>,
     pub default_csv_path: PathBuf,
+    pub audit_data_dir: Option<PathBuf>,
     pub item_codes: Arc<ItemCodeCatalog>,
     pub item_codes_value: Arc<Value>,
     pub template_value: Arc<Value>,
@@ -81,11 +88,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn from_env() -> Self {
-        let default_csv_path = std::env::var("H303_DEFAULT_CSV_PATH")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_CSV_PATH));
+        let default_csv_path = resolve_default_csv_path();
+        let audit_data_dir = resolve_audit_data_dir();
 
         let item_codes_value: Value =
             serde_json::from_str(ITEM_CODES_JSON).expect("embedded item-codes.json must parse");
@@ -98,7 +102,9 @@ impl AppState {
             session: Arc::new(RwLock::new(SessionState::default())),
             osint_config: OsintConfig::from_env(),
             firecrawl_base: None,
+            netra_base: None,
             default_csv_path,
+            audit_data_dir,
             item_codes: Arc::new(item_codes),
             item_codes_value: Arc::new(item_codes_value),
             template_value: Arc::new(template_value),
@@ -116,6 +122,11 @@ impl AppState {
         self
     }
 
+    pub fn with_netra_base(mut self, api_base: impl Into<String>) -> Self {
+        self.netra_base = Some(api_base.into().trim_end_matches('/').to_string());
+        self
+    }
+
     pub fn with_default_csv_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.default_csv_path = path.into();
         self
@@ -125,6 +136,18 @@ impl AppState {
 fn effective_firecrawl_config(state: &AppState, override_key: Option<&str>) -> FirecrawlConfig {
     let mut cfg = FirecrawlConfig::resolve(override_key);
     if let Some(base) = &state.firecrawl_base {
+        cfg.api_base = base.clone();
+    }
+    cfg
+}
+
+fn effective_netra_config(
+    state: &AppState,
+    override_key: Option<&str>,
+    override_model: Option<&str>,
+) -> NetraConfig {
+    let mut cfg = NetraConfig::resolve(override_key, override_model);
+    if let Some(base) = &state.netra_base {
         cfg.api_base = base.clone();
     }
     cfg
@@ -244,6 +267,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/live-inspect/scan-now", post(live_inspect_scan_now_handler))
         .route("/api/live-inspect/start", post(live_inspect_start_handler))
         .route("/api/live-inspect/stop", post(live_inspect_stop_handler))
+        .route("/api/ai/analyze/{index}", post(ai_analyze_record_handler))
+        .route("/api/ai/apply-playbook", post(ai_apply_playbook_handler))
         .route("/api/{*rest}", get(api_not_found).post(api_not_found).put(api_not_found))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .layer(CorsLayer::permissive())
@@ -258,6 +283,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
     let info = crate::health_status();
     let default_csv_exists = state.default_csv_path.exists();
     let firecrawl_configured = FirecrawlConfig::resolve(None).is_configured();
+    let netra_cfg = effective_netra_config(&state, None, None);
     Json(json!({
         "name": info.name,
         "version": info.version,
@@ -265,9 +291,12 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
         "milestone": info.milestone,
         "default_csv_path": state.default_csv_path.display().to_string(),
         "default_csv_exists": default_csv_exists,
+        "audit_data_dir": state.audit_data_dir.as_ref().map(|p| p.display().to_string()),
         "template_valid": info.template_valid,
         "item_codes_count": info.item_codes_count,
         "firecrawl_configured": firecrawl_configured,
+        "netra_configured": netra_cfg.is_configured(),
+        "netra_model": netra_cfg.model,
     }))
 }
 
@@ -731,6 +760,40 @@ async fn run_check_handler(State(state): State<AppState>, body: Bytes) -> Respon
             screenshot_error: None,
             live_state: LiveRecordState::default(),
         });
+    }
+
+    // Auto-attach pre-existing screenshots from Audit_Semua_Data/data_jadi/image/ (or fallback subfolder)
+    if let Some(audit_dir) = &state.audit_data_dir {
+        let mature_root = audit_dir.join("data_jadi");
+        let bulk_img_dir = mature_root.join("image");
+        if mature_root.is_dir() {
+            for rec in &mut managed {
+                if rec.screenshot_png.is_some() {
+                    continue;
+                }
+                let seed = rec.classified.submission.claims_json.seed_domain.trim().to_ascii_lowercase();
+                if seed.is_empty() {
+                    continue;
+                }
+                let candidates = [
+                    (bulk_img_dir.join(format!("{seed}.png")), "image/png"),
+                    (bulk_img_dir.join(format!("{seed}.jpg")), "image/jpeg"),
+                    (bulk_img_dir.join(format!("{seed}.jpeg")), "image/jpeg"),
+                    (mature_root.join(&seed).join(format!("{seed}.png")), "image/png"),
+                ];
+                for (path, mime) in candidates {
+                    if path.is_file()
+                        && let Ok(bytes) = std::fs::read(&path)
+                        && bytes.len() > 8
+                    {
+                        let ts = current_wib_timestamp();
+                        apply_screenshot_to_record(rec, bytes, ts, false);
+                        rec.screenshot_mime = mime.to_string();
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     if capture_screenshots && mode != CheckMode::OfflineCsv && !managed.is_empty() {
@@ -1336,19 +1399,37 @@ fn resolve_export_layout(parsed: &Value, default_json_and_image: bool) -> (Optio
         .get("split_by_tier")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let want_json_and_image = match parsed.get("package_layout").and_then(Value::as_str) {
-        Some("json_and_image") => true,
-        Some("legacy") => false,
-        _ => parsed
-            .get("include_images")
-            .and_then(Value::as_bool)
-            .unwrap_or(default_json_and_image),
-    };
-    let layout = match (split_by_tier, want_json_and_image) {
-        (false, false) => PackageLayout::JsonOnlyFlat,
-        (true, false) => PackageLayout::JsonOnlyPerTier,
-        (false, true) => PackageLayout::JsonAndImageFlat,
-        (true, true) => PackageLayout::JsonAndImagePerTier,
+    let layout = match parsed.get("package_layout").and_then(Value::as_str) {
+        Some("panitia_bulk") => {
+            if split_by_tier {
+                PackageLayout::PanitiaBulkPerTier
+            } else {
+                PackageLayout::PanitiaBulk
+            }
+        }
+        Some("per_link_folder") => {
+            if split_by_tier {
+                PackageLayout::PerLinkFolderPerTier
+            } else {
+                PackageLayout::PerLinkFolder
+            }
+        }
+        _ => {
+            let want_json_and_image = match parsed.get("package_layout").and_then(Value::as_str) {
+                Some("json_and_image") => true,
+                Some("legacy") => false,
+                _ => parsed
+                    .get("include_images")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(default_json_and_image),
+            };
+            match (split_by_tier, want_json_and_image) {
+                (false, false) => PackageLayout::JsonOnlyFlat,
+                (true, false) => PackageLayout::JsonOnlyPerTier,
+                (false, true) => PackageLayout::JsonAndImageFlat,
+                (true, true) => PackageLayout::JsonAndImagePerTier,
+            }
+        }
     };
     (tier_filter, split_by_tier, layout)
 }
@@ -2268,4 +2349,142 @@ async fn live_inspect_stop_handler(State(state): State<AppState>) -> Json<LiveIn
     let mut sum = state.live_monitor.summary.write().await;
     sum.running = false;
     Json(sum.clone())
+}
+
+async fn ai_analyze_record_handler(
+    State(state): State<AppState>,
+    Path(index): Path<usize>,
+    body: Bytes,
+) -> Response {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(err) => return api_error(StatusCode::BAD_REQUEST, format!("Invalid JSON: {err}")),
+        }
+    };
+
+    let override_key = parsed.get("netra_api_key").and_then(Value::as_str);
+    let override_model = parsed.get("model").and_then(Value::as_str);
+    let allow_queue_fallback = parsed
+        .get("allow_queue_fallback")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let cfg = effective_netra_config(&state, override_key, override_model);
+
+    let snapshot = {
+        let session = state.session.read().await;
+        session
+            .records
+            .iter()
+            .find(|r| r.index == index)
+            .map(|r| r.classified.submission.clone())
+    };
+    let Some(sub) = snapshot else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("Record {index} not found in current session"),
+        );
+    };
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("HTTP client error: {err}"),
+            );
+        }
+    };
+
+    match analyze_record_with_netra(&client, &cfg, &sub).await {
+        Ok(res) => {
+            let mut session = state.session.write().await;
+            let Some(rec) = session.records.iter_mut().find(|r| r.index == index) else {
+                return api_error(StatusCode::NOT_FOUND, format!("Record {index} disappeared"));
+            };
+            let s = &mut rec.classified.submission;
+            if !res.ringkasan.trim().is_empty() {
+                s.dossier_data.sampul.ringkasan = res.ringkasan.clone();
+            }
+            if !res.suggested_category.trim().is_empty() {
+                s.claims_json.category_claim = res.suggested_category.clone();
+            }
+            for kw in &res.keywords {
+                if !s
+                    .dossier_data
+                    .elemen_judol
+                    .kata_kunci_promosi
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(kw))
+                {
+                    s.dossier_data.elemen_judol.kata_kunci_promosi.push(kw.clone());
+                }
+            }
+            ensure_playbook_ai_used(s);
+            let ts = current_wib_timestamp();
+            s.internal_tracking.updated_at = Some(ts);
+            rec.is_edited = true;
+
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "index": index,
+                    "netra_live": true,
+                    "model_used": res.model_used,
+                    "ringkasan": s.dossier_data.sampul.ringkasan,
+                    "ai_used": s.claims_json.ai_used,
+                    "record": rec.to_summary(),
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            if allow_queue_fallback {
+                let mut session = state.session.write().await;
+                if let Some(rec) = session.records.iter_mut().find(|r| r.index == index) {
+                    ensure_playbook_ai_used(&mut rec.classified.submission);
+                    let summary = rec.to_summary();
+                    let ai_used = rec.classified.submission.claims_json.ai_used.clone();
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "index": index,
+                            "netra_live": false,
+                            "fallback_used": true,
+                            "warning": err,
+                            "ai_used": ai_used,
+                            "record": summary,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+            api_error(StatusCode::BAD_GATEWAY, err)
+        }
+    }
+}
+
+async fn ai_apply_playbook_handler(State(state): State<AppState>) -> Json<Value> {
+    let mut updated = 0usize;
+    let total;
+    {
+        let mut session = state.session.write().await;
+        total = session.records.len();
+        for rec in &mut session.records {
+            if ensure_playbook_ai_used(&mut rec.classified.submission) {
+                updated += 1;
+                rec.is_edited = true;
+            }
+        }
+    }
+    Json(json!({
+        "total_records": total,
+        "updated_records": updated,
+        "ai_used_label": PLAYBOOK_AI_USED_LABEL,
+    }))
 }

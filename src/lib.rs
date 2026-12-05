@@ -8,6 +8,7 @@ pub mod csv_ingest;
 pub mod filter;
 pub mod live_inspect;
 pub mod models;
+pub mod netra_ai;
 pub mod normalize;
 pub mod osint;
 pub mod safety;
@@ -22,6 +23,40 @@ pub const ITEM_CODES_JSON: &str =
     include_str!("../assets/item-codes.json");
 
 pub const DEFAULT_CSV_PATH: &str = r"c:\Users\acer\Downloads\audit-data-rifsan.csv";
+
+pub fn resolve_audit_data_dir() -> Option<std::path::PathBuf> {
+    if let Ok(raw) = std::env::var("H303_AUDIT_DATA_DIR") {
+        let p = std::path::PathBuf::from(raw.trim());
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        std::path::PathBuf::from("../Audit_Semua_Data"),
+        std::path::PathBuf::from(r"c:\Users\acer\Downloads\asetsklripsi\Audit_Semua_Data"),
+    ];
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+pub fn resolve_default_csv_path() -> std::path::PathBuf {
+    for var in ["H303_DEFAULT_CSV_PATH", "DEFAULT_AUDIT_CSV"] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return std::path::PathBuf::from(trimmed);
+            }
+        }
+    }
+    if let Some(dir) = resolve_audit_data_dir() {
+        let unified = dir
+            .join("gabungan_data_mentah")
+            .join("gabungan_data_mentah_terkurasi.csv");
+        if unified.is_file() {
+            return unified;
+        }
+    }
+    std::path::PathBuf::from(DEFAULT_CSV_PATH)
+}
 
 pub const REQUIRED_TOP_LEVEL_KEYS: [&str; 4] = [
     "_schema_info",

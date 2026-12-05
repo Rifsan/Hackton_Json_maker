@@ -787,3 +787,191 @@ async fn m3_05_live_inspect_detects_active_down_and_transition() {
     let stop_json = body_json(stop_resp).await;
     assert_eq!(stop_json["running"], false);
 }
+
+#[tokio::test]
+async fn m3_06_netra_ai_and_per_link_folder_export() {
+    use axum::routing::post;
+    use tokio::net::TcpListener;
+
+    let netra_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "model": "deepseek/deepseek-v4.1-flash:uncensored",
+                    "choices": [{
+                        "message": {
+                            "content": "{\"ringkasan\":\"Ringkasan Netra DeepSeek valid untuk contoh-slot.test.\",\"category_claim\":\"judol\",\"keywords\":[\"slot\",\"qris\"],\"next_actions\":[\"Ekspor PDF\"]}"
+                        }
+                    }]
+                })),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, netra_app).await.unwrap();
+    });
+
+    let state = AppState::from_env().with_netra_base(format!("http://{addr}/v1"));
+    let app = build_router(state);
+
+    let boundary = "----H303TestBoundaryM306";
+    let csv_bytes = "link,bentuk_catat,tingkat_verifikasi,status_audit,kategori_asal,sumber_data,overlap_antrean_iqbal,alasan,prioritas_tindak_lanjut\nhttps://contoh-slot.test,contoh-slot.test,terverifikasi,terverifikasi,Judi Online (Judol),audit,,bukti publik aktif,tinggi\n";
+    let multipart_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audit.csv\"\r\nContent-Type: text/csv\r\n\r\n{csv_bytes}\r\n--{boundary}--\r\n"
+    );
+    let up = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/csv/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::OK);
+
+    let run = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/run-check")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "mode": "offline_csv", "selection": "all" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status(), StatusCode::OK);
+
+    let ai_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ai/analyze/1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "netra_api_key": "mock-netra-key" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ai_resp.status(), StatusCode::OK);
+    let ai_json = body_json(ai_resp).await;
+    assert_eq!(ai_json["netra_live"], true);
+    assert!(
+        ai_json["ringkasan"]
+            .as_str()
+            .unwrap()
+            .contains("Netra DeepSeek")
+    );
+
+    let play_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ai/apply-playbook")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(play_resp.status(), StatusCode::OK);
+
+    // 1) Test panitia_bulk layout: 1 folder json/ (<domain>.json pure panitia schema) + 1 bulk image/
+    let bulk_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/export/zip")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "package_layout": "panitia_bulk" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bulk_resp.status(), StatusCode::OK);
+    let bulk_bytes = bulk_resp.into_body().collect().await.unwrap().to_bytes();
+    let mut bz = ZipArchive::new(Cursor::new(bulk_bytes)).unwrap();
+    let bnames: Vec<String> = (0..bz.len())
+        .map(|i| bz.name_for_index(i).unwrap().unwrap().to_string())
+        .collect();
+    assert!(
+        bnames.iter().any(|n| n == "json/contoh-slot.test.json"),
+        "expected json/contoh-slot.test.json in {bnames:?}"
+    );
+    let mut bf = bz.by_name("json/contoh-slot.test.json").unwrap();
+    let mut b_text = String::new();
+    std::io::Read::read_to_string(&mut bf, &mut b_text).unwrap();
+    let b_json: Value = serde_json::from_str(&b_text).unwrap();
+    assert!(b_json.get("_schema_info").is_none());
+    assert_eq!(b_json["seed_domain"], "contoh-slot.test");
+    assert!(
+        b_json["ai_used"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").to_ascii_lowercase().contains("deepseek"))
+    );
+
+    // 2) Test per_link_folder layout
+    let zip_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/export/zip")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "package_layout": "per_link_folder" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zip_resp.status(), StatusCode::OK);
+    let zip_bytes = zip_resp.into_body().collect().await.unwrap().to_bytes();
+    let mut z = ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+    let names: Vec<String> = (0..z.len())
+        .map(|i| z.name_for_index(i).unwrap().unwrap().to_string())
+        .collect();
+    assert!(names.iter().any(|n| n.ends_with("/dossier.json")));
+    assert!(names.iter().any(|n| n.ends_with("/claims.json")));
+    assert!(names.iter().any(|n| n.ends_with("/evidence.md")));
+
+    let claims_name = names.iter().find(|n| n.ends_with("/claims.json")).unwrap().clone();
+    let mut cf = z.by_name(&claims_name).unwrap();
+    let mut claims_text = String::new();
+    std::io::Read::read_to_string(&mut cf, &mut claims_text).unwrap();
+    assert!(claims_text.to_ascii_lowercase().contains("deepseek"));
+
+    // 3) Verify unified Audit_Semua_Data CSV ingests cleanly if present on disk
+    let unified = std::path::Path::new(
+        r"c:\Users\acer\Downloads\asetsklripsi\Audit_Semua_Data\gabungan_data_mentah\gabungan_data_mentah_terkurasi.csv",
+    );
+    if unified.is_file() {
+        let ingested = hackathon_303_app::csv_ingest::load_csv_file(unified).unwrap();
+        assert_eq!(
+            ingested.summary.schema_mode,
+            hackathon_303_app::models::CsvSchemaMode::RifsanFull
+        );
+        assert!(ingested.rows.len() > 9000);
+    }
+}

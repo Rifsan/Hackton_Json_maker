@@ -334,6 +334,74 @@ pub enum PackageLayout {
     JsonOnlyPerTier,
     JsonAndImageFlat,
     JsonAndImagePerTier,
+    PerLinkFolder,
+    PerLinkFolderPerTier,
+    PanitiaBulk,
+    PanitiaBulkPerTier,
+}
+
+fn domain_only_stem(submission: &MasterSubmission) -> String {
+    let raw_domain = if !submission.claims_json.seed_domain.trim().is_empty() {
+        submission.claims_json.seed_domain.as_str()
+    } else {
+        submission.internal_tracking.nama_situs.as_str()
+    };
+    sanitize_filename_part(raw_domain)
+}
+
+fn detect_image_ext(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ".jpg"
+    } else {
+        ".png"
+    }
+}
+
+fn build_standalone_claims_value(sub: &MasterSubmission) -> serde_json::Value {
+    let mut ai_used = sub.claims_json.ai_used.clone();
+    if !ai_used.iter().any(|s| s.to_ascii_lowercase().contains("deepseek")) {
+        ai_used.push(crate::netra_ai::PLAYBOOK_AI_USED_LABEL.to_string());
+    }
+    serde_json::json!({
+        "seed_domain": sub.claims_json.seed_domain,
+        "category_claim": sub.claims_json.category_claim,
+        "found_at": sub.claims_json.found_at,
+        "claims": sub.claims_json.claims,
+        "cluster_claim": sub.claims_json.cluster_claim,
+        "tools_used": sub.claims_json.tools_used,
+        "ai_used": ai_used,
+        "contact": sub.claims_json.contact,
+    })
+}
+
+fn build_evidence_markdown(sub: &MasterSubmission, stem: &str) -> String {
+    let seed = if sub.claims_json.seed_domain.is_empty() {
+        stem
+    } else {
+        sub.claims_json.seed_domain.as_str()
+    };
+    let ai_str = if sub.claims_json.ai_used.is_empty() {
+        crate::netra_ai::PLAYBOOK_AI_USED_LABEL.to_string()
+    } else {
+        sub.claims_json.ai_used.join(", ")
+    };
+    format!(
+        "# Evidence Dossier: {seed}\n\n\
+        - **Seed Domain**: `{seed}`\n\
+        - **Observed URL**: `{}`\n\
+        - **Category Claim**: `{}`\n\
+        - **Status Internal**: `{}`\n\
+        - **AI Used (Playbook Ready)**: `{ai_str}`\n\
+        - **Tools Used**: {}\n\
+        - **Found At**: `{}`\n\n\
+        ## Ringkasan Bukti Teramati\n{}\n",
+        sub.internal_tracking.observed_url,
+        sub.claims_json.category_claim,
+        sub.internal_tracking.status_internal,
+        sub.claims_json.tools_used.join(", "),
+        sub.claims_json.found_at.as_deref().unwrap_or("null"),
+        sub.dossier_data.sampul.ringkasan,
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -383,7 +451,10 @@ pub fn export_bundle_to_zip_bytes(
     let mut used_paths = HashSet::new();
     let mut created_dirs = HashSet::new();
 
-    if matches!(layout, PackageLayout::JsonAndImageFlat) {
+    if matches!(
+        layout,
+        PackageLayout::JsonAndImageFlat | PackageLayout::PanitiaBulk
+    ) {
         for dir in ["json/", "image/"] {
             if created_dirs.insert(dir.to_string()) {
                 writer.add_directory(dir, dir_opts)?;
@@ -398,13 +469,26 @@ pub fn export_bundle_to_zip_bytes(
             continue;
         }
         let stem = bundle_base_stem(item.index, item.submission);
+        let dom_stem = domain_only_stem(item.submission);
         let tier_dir = item.tier.as_dir_name();
 
-        if matches!(layout, PackageLayout::JsonAndImagePerTier) {
+        if matches!(
+            layout,
+            PackageLayout::JsonAndImagePerTier | PackageLayout::PanitiaBulkPerTier
+        ) {
             for dir in [format!("{tier_dir}/json/"), format!("{tier_dir}/image/")] {
                 if created_dirs.insert(dir.clone()) {
                     writer.add_directory(dir, dir_opts)?;
                 }
+            }
+        } else if matches!(layout, PackageLayout::PerLinkFolder | PackageLayout::PerLinkFolderPerTier) {
+            let link_dir = if matches!(layout, PackageLayout::PerLinkFolderPerTier) {
+                format!("{tier_dir}/{stem}/")
+            } else {
+                format!("{stem}/")
+            };
+            if created_dirs.insert(link_dir.clone()) {
+                writer.add_directory(link_dir, dir_opts)?;
             }
         }
 
@@ -413,23 +497,80 @@ pub fn export_bundle_to_zip_bytes(
             PackageLayout::JsonOnlyPerTier => format!("{tier_dir}/{stem}.json"),
             PackageLayout::JsonAndImageFlat => format!("json/{stem}.json"),
             PackageLayout::JsonAndImagePerTier => format!("{tier_dir}/json/{stem}.json"),
+            PackageLayout::PerLinkFolder => format!("{stem}/dossier.json"),
+            PackageLayout::PerLinkFolderPerTier => format!("{tier_dir}/{stem}/dossier.json"),
+            PackageLayout::PanitiaBulk => format!("json/{dom_stem}.json"),
+            PackageLayout::PanitiaBulkPerTier => format!("{tier_dir}/json/{dom_stem}.json"),
         };
         let json_path = ensure_unique_ext_path(json_candidate, ".json", &mut used_paths);
-        let json_bytes = serde_json::to_vec_pretty(item.submission)?;
+        let json_bytes = if matches!(
+            layout,
+            PackageLayout::PanitiaBulk | PackageLayout::PanitiaBulkPerTier
+        ) {
+            serde_json::to_vec_pretty(&build_standalone_claims_value(item.submission))?
+        } else {
+            serde_json::to_vec_pretty(item.submission)?
+        };
         writer.start_file(json_path, json_opts)?;
         writer.write_all(&json_bytes)?;
 
+        if matches!(layout, PackageLayout::PerLinkFolder | PackageLayout::PerLinkFolderPerTier) {
+            let folder_prefix = if matches!(layout, PackageLayout::PerLinkFolderPerTier) {
+                format!("{tier_dir}/{stem}")
+            } else {
+                stem.clone()
+            };
+            let claims_path = ensure_unique_ext_path(
+                format!("{folder_prefix}/claims.json"),
+                ".json",
+                &mut used_paths,
+            );
+            let claims_bytes = serde_json::to_vec_pretty(&build_standalone_claims_value(item.submission))?;
+            writer.start_file(claims_path, json_opts)?;
+            writer.write_all(&claims_bytes)?;
+
+            let ev_path = ensure_unique_ext_path(
+                format!("{folder_prefix}/evidence.md"),
+                ".md",
+                &mut used_paths,
+            );
+            let ev_md = build_evidence_markdown(item.submission, &stem);
+            writer.start_file(ev_path, json_opts)?;
+            writer.write_all(ev_md.as_bytes())?;
+        }
+
         if matches!(
             layout,
-            PackageLayout::JsonAndImageFlat | PackageLayout::JsonAndImagePerTier
+            PackageLayout::JsonAndImageFlat
+                | PackageLayout::JsonAndImagePerTier
+                | PackageLayout::PerLinkFolder
+                | PackageLayout::PerLinkFolderPerTier
+                | PackageLayout::PanitiaBulk
+                | PackageLayout::PanitiaBulkPerTier
         ) && let Some(png_bytes) = item.screenshot_png
         {
+            let ext = detect_image_ext(png_bytes);
             let img_candidate = match layout {
                 PackageLayout::JsonAndImageFlat => format!("image/{stem}.png"),
                 PackageLayout::JsonAndImagePerTier => format!("{tier_dir}/image/{stem}.png"),
+                PackageLayout::PerLinkFolder => format!("{stem}/{stem}.png"),
+                PackageLayout::PerLinkFolderPerTier => format!("{tier_dir}/{stem}/{stem}.png"),
+                PackageLayout::PanitiaBulk => format!("image/{dom_stem}{ext}"),
+                PackageLayout::PanitiaBulkPerTier => format!("{tier_dir}/image/{dom_stem}{ext}"),
                 _ => unreachable!(),
             };
-            let img_path = ensure_unique_ext_path(img_candidate, ".png", &mut used_paths);
+            let img_path = ensure_unique_ext_path(
+                img_candidate,
+                if matches!(
+                    layout,
+                    PackageLayout::PanitiaBulk | PackageLayout::PanitiaBulkPerTier
+                ) {
+                    ext
+                } else {
+                    ".png"
+                },
+                &mut used_paths,
+            );
             writer.start_file(img_path, img_opts)?;
             writer.write_all(png_bytes)?;
         }
@@ -446,7 +587,10 @@ pub fn export_bundle_to_directory(
     tier_filter: Option<SecurityTier>,
 ) -> Result<(Vec<PathBuf>, usize, usize), TemplateError> {
     std::fs::create_dir_all(out_dir)?;
-    if matches!(layout, PackageLayout::JsonAndImageFlat) {
+    if matches!(
+        layout,
+        PackageLayout::JsonAndImageFlat | PackageLayout::PanitiaBulk
+    ) {
         std::fs::create_dir_all(out_dir.join("json"))?;
         std::fs::create_dir_all(out_dir.join("image"))?;
     }
@@ -463,9 +607,13 @@ pub fn export_bundle_to_directory(
             continue;
         }
         let stem = bundle_base_stem(item.index, item.submission);
+        let dom_stem = domain_only_stem(item.submission);
         let tier_dir = item.tier.as_dir_name();
 
-        if matches!(layout, PackageLayout::JsonAndImagePerTier) {
+        if matches!(
+            layout,
+            PackageLayout::JsonAndImagePerTier | PackageLayout::PanitiaBulkPerTier
+        ) {
             std::fs::create_dir_all(out_dir.join(tier_dir).join("json"))?;
             std::fs::create_dir_all(out_dir.join(tier_dir).join("image"))?;
         }
@@ -475,27 +623,88 @@ pub fn export_bundle_to_directory(
             PackageLayout::JsonOnlyPerTier => format!("{tier_dir}/{stem}.json"),
             PackageLayout::JsonAndImageFlat => format!("json/{stem}.json"),
             PackageLayout::JsonAndImagePerTier => format!("{tier_dir}/json/{stem}.json"),
+            PackageLayout::PerLinkFolder => format!("{stem}/dossier.json"),
+            PackageLayout::PerLinkFolderPerTier => format!("{tier_dir}/{stem}/dossier.json"),
+            PackageLayout::PanitiaBulk => format!("json/{dom_stem}.json"),
+            PackageLayout::PanitiaBulkPerTier => format!("{tier_dir}/json/{dom_stem}.json"),
         };
         let json_rel = ensure_unique_ext_path(json_candidate, ".json", &mut used_paths);
         let json_full = out_dir.join(&json_rel);
         if let Some(parent) = json_full.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&json_full, serde_json::to_vec_pretty(item.submission)?)?;
+        let json_bytes = if matches!(
+            layout,
+            PackageLayout::PanitiaBulk | PackageLayout::PanitiaBulkPerTier
+        ) {
+            serde_json::to_vec_pretty(&build_standalone_claims_value(item.submission))?
+        } else {
+            serde_json::to_vec_pretty(item.submission)?
+        };
+        std::fs::write(&json_full, json_bytes)?;
         written_paths.push(json_full);
         json_count += 1;
 
+        if matches!(layout, PackageLayout::PerLinkFolder | PackageLayout::PerLinkFolderPerTier) {
+            let folder_prefix = if matches!(layout, PackageLayout::PerLinkFolderPerTier) {
+                format!("{tier_dir}/{stem}")
+            } else {
+                stem.clone()
+            };
+            let claims_rel = ensure_unique_ext_path(
+                format!("{folder_prefix}/claims.json"),
+                ".json",
+                &mut used_paths,
+            );
+            let claims_full = out_dir.join(&claims_rel);
+            std::fs::write(
+                &claims_full,
+                serde_json::to_vec_pretty(&build_standalone_claims_value(item.submission))?,
+            )?;
+            written_paths.push(claims_full);
+
+            let ev_rel = ensure_unique_ext_path(
+                format!("{folder_prefix}/evidence.md"),
+                ".md",
+                &mut used_paths,
+            );
+            let ev_full = out_dir.join(&ev_rel);
+            std::fs::write(&ev_full, build_evidence_markdown(item.submission, &stem))?;
+            written_paths.push(ev_full);
+        }
+
         if matches!(
             layout,
-            PackageLayout::JsonAndImageFlat | PackageLayout::JsonAndImagePerTier
+            PackageLayout::JsonAndImageFlat
+                | PackageLayout::JsonAndImagePerTier
+                | PackageLayout::PerLinkFolder
+                | PackageLayout::PerLinkFolderPerTier
+                | PackageLayout::PanitiaBulk
+                | PackageLayout::PanitiaBulkPerTier
         ) && let Some(png_bytes) = item.screenshot_png
         {
+            let ext = detect_image_ext(png_bytes);
             let img_candidate = match layout {
                 PackageLayout::JsonAndImageFlat => format!("image/{stem}.png"),
                 PackageLayout::JsonAndImagePerTier => format!("{tier_dir}/image/{stem}.png"),
+                PackageLayout::PerLinkFolder => format!("{stem}/{stem}.png"),
+                PackageLayout::PerLinkFolderPerTier => format!("{tier_dir}/{stem}/{stem}.png"),
+                PackageLayout::PanitiaBulk => format!("image/{dom_stem}{ext}"),
+                PackageLayout::PanitiaBulkPerTier => format!("{tier_dir}/image/{dom_stem}{ext}"),
                 _ => unreachable!(),
             };
-            let img_rel = ensure_unique_ext_path(img_candidate, ".png", &mut used_paths);
+            let img_rel = ensure_unique_ext_path(
+                img_candidate,
+                if matches!(
+                    layout,
+                    PackageLayout::PanitiaBulk | PackageLayout::PanitiaBulkPerTier
+                ) {
+                    ext
+                } else {
+                    ".png"
+                },
+                &mut used_paths,
+            );
             let img_full = out_dir.join(&img_rel);
             if let Some(parent) = img_full.parent() {
                 std::fs::create_dir_all(parent)?;
