@@ -1,0 +1,851 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hackathon 303 Operations — Auto JSON & 3-Tier Classifier</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-2: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ketat: #10b981;
+      --sedang: #f59e0b;
+      --lemah: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      line-height: 1.45;
+    }
+    .container { max-width: 1380px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    header h1 { margin: 0; font-size: 1.35rem; }
+    .subtitle { color: var(--muted); font-size: 0.88rem; }
+    .pill {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: rgba(59, 130, 246, 0.16);
+      color: #93c5fd;
+      border: 1px solid rgba(59, 130, 246, 0.35);
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .panel h2, .panel h3 {
+      margin: 0 0 12px 0;
+      font-size: 1rem;
+      color: #e2e8f0;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .row:last-child { margin-bottom: 0; }
+    label { font-size: 0.85rem; color: #cbd5e1; }
+    input, select, textarea {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid #475569;
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 0.88rem;
+    }
+    input[type="number"] { width: 92px; }
+    input[type="checkbox"] { width: auto; accent-color: var(--accent); }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: 0;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: var(--accent-hover); }
+    button.secondary { background: var(--panel-2); border: 1px solid var(--border); }
+    button.secondary:hover { background: #334155; }
+    button.danger { background: #b91c1c; }
+    button.danger:hover { background: #991b1b; }
+    button.tab { background: var(--panel-2); border: 1px solid var(--border); }
+    button.tab.active { background: #0284c7; border-color: #38bdf8; }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .card .label { font-size: 0.8rem; color: var(--muted); }
+    .card .val { font-size: 1.5rem; font-weight: 700; margin-top: 2px; }
+    .card.ketat { border-left: 4px solid var(--ketat); }
+    .card.sedang { border-left: 4px solid var(--sedang); }
+    .card.lemah { border-left: 4px solid var(--lemah); }
+    .workspace {
+      display: grid;
+      grid-template-columns: 1fr 1.2fr;
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      .workspace { grid-template-columns: 1fr; }
+    }
+    #records-list {
+      max-height: 540px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #0f172a;
+    }
+    .rec-item {
+      padding: 10px 12px;
+      border-bottom: 1px solid #1e293b;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .rec-item:hover, .rec-item.selected { background: #1e293b; }
+    .rec-meta { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+    .badges { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .badge {
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: #334155;
+      color: #e2e8f0;
+    }
+    .badge.keamanan_ketat { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.4); }
+    .badge.keamanan_sedang { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .badge.keamanan_lemah { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
+    .badge.edited { background: rgba(59, 130, 246, 0.25); color: #93c5fd; }
+    .badge.flag { background: rgba(234, 88, 12, 0.22); color: #fdba74; }
+    textarea {
+      width: 100%;
+      min-height: 360px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      resize: vertical;
+    }
+    .status-text { font-size: 0.85rem; color: #cbd5e1; }
+    .status-error { color: #fca5a5; }
+    .status-ok { color: #6ee7b7; }
+    .grid-form {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field input, .field select { width: 100%; }
+    .badge.img { background: rgba(14, 165, 233, 0.22); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.4); }
+    .screenshot-box {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .screenshot-frame {
+      margin-top: 8px;
+      border: 1px dashed #334155;
+      border-radius: 6px;
+      min-height: 84px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background: #020617;
+    }
+    .screenshot-frame img {
+      display: none;
+      width: 100%;
+      max-height: 280px;
+      object-fit: contain;
+    }
+    .screenshot-empty {
+      color: var(--muted);
+      font-size: 0.82rem;
+      padding: 14px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Hackathon 303 Operations — Auto JSON & 3-Tier Security Classifier</h1>
+        <div class="subtitle">Generator JSON Master Submission 1:1 dari audit CSV, 3 mode pengecekan pasif, 3 tingkat keamanan, dan editor pra-ekspor.</div>
+      </div>
+      <span class="pill">R4 Safe: Read-Only Passive OSINT</span>
+    </header>
+
+    <section class="panel">
+      <h2>1. Sumber Data CSV & Kontrol Generasi</h2>
+      <div class="row">
+        <button id="btn-load-default" data-testid="load-default-csv">Load Default CSV</button>
+        <label for="csv-file-input">Upload CSV Audit:</label>
+        <input id="csv-file-input" data-testid="csv-upload-input" type="file" accept=".csv,text/csv" />
+        <span id="ingestion-status" data-testid="ingestion-status" class="status-text">Belum ada CSV dimuat.</span>
+      </div>
+
+      <div class="row">
+        <label for="check-mode">Checking Mode:</label>
+        <select id="check-mode" data-testid="mode-select">
+          <option value="offline_csv">offline_csv (Pemetaan CSV Offline)</option>
+          <option value="passive_osint">passive_osint (DoH + RDAP + Passive HTTP)</option>
+          <option value="hybrid">hybrid (CSV Baseline + Passive OSINT)</option>
+        </select>
+
+        <label for="selection-type">Selection:</label>
+        <select id="selection-type" data-testid="selection-type">
+          <option value="all">all (Semua Kandidat)</option>
+          <option value="count">count (Jumlah 1..N)</option>
+          <option value="range">range (Rentang Start-End)</option>
+        </select>
+
+        <label for="selection-count">Count:</label>
+        <input id="selection-count" data-testid="selection-count" type="number" value="10" min="1" />
+
+        <label for="selection-start">Start:</label>
+        <input id="selection-start" data-testid="selection-start" type="number" value="10" min="1" />
+
+        <label for="selection-end">End:</label>
+        <input id="selection-end" data-testid="selection-end" type="number" value="200" min="1" />
+      </div>
+
+      <div class="row">
+        <label><input id="opt-include-synthetic" data-testid="include-synthetic" type="checkbox" /> Include Synthetic (.test / .example)</label>
+        <label><input id="opt-include-potential" data-testid="include-potential" type="checkbox" checked /> Include Potential Judol</label>
+        <label><input id="opt-capture-screenshots" data-testid="capture-screenshots" type="checkbox" /> Auto-Screenshot Target (Chrome/Edge, mode OSINT/Hybrid)</label>
+        <button id="btn-run-check" data-testid="run-check">Run Check & Generate JSON</button>
+        <span id="run-summary" data-testid="run-summary" class="status-text"></span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>2. 3 Output Tingkat Keamanan & Ekspor Batch</h2>
+      <div class="cards">
+        <div class="card ketat">
+          <div class="label">Keamanan Ketat</div>
+          <div class="val" id="card-ketat">0</div>
+        </div>
+        <div class="card sedang">
+          <div class="label">Keamanan Sedang</div>
+          <div class="val" id="card-sedang">0</div>
+        </div>
+        <div class="card lemah">
+          <div class="label">Keamanan Lemah</div>
+          <div class="val" id="card-lemah">0</div>
+        </div>
+      </div>
+
+      <div class="row">
+        <button class="tab active" data-tier="all" data-testid="tab-all">All Tiers (<span id="cnt-all">0</span>)</button>
+        <button class="tab" data-tier="keamanan_ketat" data-testid="tab-ketat">keamanan ketat (<span id="cnt-ketat">0</span>)</button>
+        <button class="tab" data-tier="keamanan_sedang" data-testid="tab-sedang">keamanan sedang (<span id="cnt-sedang">0</span>)</button>
+        <button class="tab" data-tier="keamanan_lemah" data-testid="tab-lemah">keamanan lemah (<span id="cnt-lemah">0</span>)</button>
+        <input id="search-input" data-testid="search-input" placeholder="Search domain..." />
+        <label><input id="split-by-tier" data-testid="split-by-tier" type="checkbox" /> Split by tier (3 folder di ZIP)</label>
+        <label><input id="opt-folder-json-image" data-testid="folder-json-image" type="checkbox" checked /> Format Folder json/ &amp; image/</label>
+        <button id="btn-export-zip" data-testid="export-zip">Export ZIP</button>
+        <button id="btn-export-folder" data-testid="export-folder" class="secondary">Export Folder ke Disk</button>
+      </div>
+      <div class="row" style="margin-top:-4px;">
+        <span id="export-folder-status" data-testid="export-folder-status" class="status-text"></span>
+      </div>
+
+      <div class="workspace">
+        <div>
+          <div id="records-list" data-testid="records-list">
+            <div style="padding:14px;color:#94a3b8;">Jalankan "Load Default CSV" atau Upload CSV lalu klik "Run Check & Generate JSON".</div>
+          </div>
+          <div class="row" style="margin-top:8px;justify-content:space-between;">
+            <span id="pagination-info" class="status-text"></span>
+            <div class="row" style="margin-bottom:0;">
+              <button id="btn-prev-page" class="secondary">Prev</button>
+              <button id="btn-next-page" class="secondary">Next</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" id="editor-panel" data-testid="editor-panel" style="margin-bottom:0;background:#1e293b;">
+          <h3>3. Pre-Export JSON Inspector & Editor</h3>
+          <div class="grid-form">
+            <div class="field">
+              <label for="ed-team">Team:</label>
+              <input id="ed-team" data-testid="editor-team" placeholder="NAMA_TIM_ANDA" />
+            </div>
+            <div class="field">
+              <label for="ed-contact">Contact:</label>
+              <input id="ed-contact" data-testid="editor-contact" placeholder="ketua@example.com" />
+            </div>
+            <div class="field">
+              <label for="ed-tier">Override Security Tier:</label>
+              <select id="ed-tier" data-testid="editor-tier">
+                <option value="keamanan_ketat">keamanan_ketat</option>
+                <option value="keamanan_sedang">keamanan_sedang</option>
+                <option value="keamanan_lemah">keamanan_lemah</option>
+              </select>
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:10px;">
+            <label for="ed-summary">Ringkasan (dossier_data.sampul.ringkasan):</label>
+            <input id="ed-summary" data-testid="editor-ringkasan" placeholder="Ringkasan temuan..." />
+          </div>
+          <div class="row">
+            <label for="ed-item-code">Add Item Code:</label>
+            <select id="ed-item-code" data-testid="editor-item-code"></select>
+            <label for="ed-evidence-page">Page:</label>
+            <input id="ed-evidence-page" type="number" value="1" min="1" style="width:72px;" />
+            <button id="btn-add-claim" data-testid="add-claim" class="secondary">Add Claim</button>
+          </div>
+          <div class="screenshot-box" data-testid="screenshot-box">
+            <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+              <strong>Pratinjau Gambar Target (Screenshot)</strong>
+              <div class="row" style="margin-bottom:0;">
+                <button id="btn-capture-screenshot" data-testid="capture-screenshot" class="secondary">Capture Screenshot Target Ini</button>
+              </div>
+            </div>
+            <div id="screenshot-status" data-testid="screenshot-status" class="status-text">Pilih record lalu klik "Capture Screenshot Target Ini".</div>
+            <div class="screenshot-frame">
+              <div id="ed-screenshot-empty" class="screenshot-empty">Belum ada gambar screenshot untuk target ini.</div>
+              <a id="ed-screenshot-link" href="#" target="_blank" rel="noopener noreferrer" style="display:none;width:100%;">
+                <img id="ed-screenshot-img" data-testid="screenshot-preview" alt="Screenshot target" style="display:block;" />
+              </a>
+            </div>
+          </div>
+          <textarea id="ed-raw-json" data-testid="editor-raw-json" spellcheck="false"></textarea>
+          <div class="row" style="margin-top:10px;">
+            <button id="btn-save-edits" data-testid="save-edits">Save Edits</button>
+            <button id="btn-reset-edits" data-testid="reset-edits" class="secondary">Reset</button>
+            <button id="btn-download-single" data-testid="download-single" class="secondary">Download Single JSON</button>
+            <span id="editor-status" data-testid="editor-status" class="status-text"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+  (() => {
+    let activeTier = 'all';
+    let activeIndex = null;
+    let currentSubmission = null;
+    let currentPage = 1;
+    let currentTotal = 0;
+    const perPage = 50;
+
+    function setEditorStatus(msg, isError = false) {
+      const el = document.getElementById('editor-status');
+      el.textContent = msg;
+      el.className = 'status-text ' + (isError ? 'status-error' : 'status-ok');
+    }
+
+    async function api(url, opts = {}) {
+      const resp = await fetch(url, opts);
+      if (!resp.ok) {
+        let msg = 'HTTP ' + resp.status;
+        try {
+          const text = await resp.text();
+          const parsed = JSON.parse(text);
+          msg = parsed.error || text || msg;
+          if (Array.isArray(parsed.details) && parsed.details.length > 0) {
+            msg += ': ' + parsed.details.join('; ');
+          }
+        } catch (_) {}
+        throw new Error(msg);
+      }
+      return resp;
+    }
+
+    async function initItemCodes() {
+      const r = await api('/api/item-codes');
+      const data = await r.json();
+      const sel = document.getElementById('ed-item-code');
+      sel.innerHTML = '';
+      for (const item of data.items || []) {
+        const opt = document.createElement('option');
+        opt.value = item.item_code;
+        opt.textContent = item.item_code + ' (' + item.group + ')';
+        sel.appendChild(opt);
+      }
+    }
+
+    function updateTierCounts(tc) {
+      const k = Number(tc?.keamanan_ketat || 0);
+      const s = Number(tc?.keamanan_sedang || 0);
+      const l = Number(tc?.keamanan_lemah || 0);
+      document.getElementById('cnt-all').textContent = String(k + s + l);
+      document.getElementById('cnt-ketat').textContent = String(k);
+      document.getElementById('cnt-sedang').textContent = String(s);
+      document.getElementById('cnt-lemah').textContent = String(l);
+      document.getElementById('card-ketat').textContent = String(k);
+      document.getElementById('card-sedang').textContent = String(s);
+      document.getElementById('card-lemah').textContent = String(l);
+    }
+
+    function syncQuickInputsFromTextarea() {
+      try {
+        const raw = JSON.parse(document.getElementById('ed-raw-json').value);
+        currentSubmission = raw;
+        document.getElementById('ed-team').value = raw?.claims_json?.team ?? '';
+        document.getElementById('ed-contact').value = raw?.claims_json?.contact ?? '';
+        document.getElementById('ed-summary').value = raw?.dossier_data?.sampul?.ringkasan ?? '';
+      } catch (_) {}
+    }
+
+    function syncTextareaFromQuickField(mutator) {
+      try {
+        const raw = JSON.parse(document.getElementById('ed-raw-json').value);
+        mutator(raw);
+        currentSubmission = raw;
+        document.getElementById('ed-raw-json').value = JSON.stringify(raw, null, 2);
+      } catch (_) {}
+    }
+
+    async function loadRecords() {
+      const q = new URLSearchParams({
+        page: String(currentPage),
+        per_page: String(perPage),
+      });
+      if (activeTier !== 'all') q.set('tier', activeTier);
+      const search = document.getElementById('search-input').value.trim();
+      if (search) q.set('search', search);
+
+      const r = await api('/api/records?' + q.toString());
+      const data = await r.json();
+      currentTotal = Number(data.total || 0);
+
+      const list = document.getElementById('records-list');
+      list.innerHTML = '';
+
+      const items = data.items || [];
+      if (items.length === 0) {
+        const empty = document.createElement('div');
+        empty.style.padding = '14px';
+        empty.style.color = '#94a3b8';
+        empty.textContent = 'Tidak ada record yang cocok pada filter ini.';
+        list.appendChild(empty);
+      }
+
+      for (const rec of items) {
+        const div = document.createElement('div');
+        div.className = 'rec-item' + (rec.index === activeIndex ? ' selected' : '');
+        div.dataset.index = String(rec.index);
+        div.dataset.domain = rec.seed_domain;
+
+        const left = document.createElement('div');
+        const title = document.createElement('div');
+        const idxText = document.createTextNode('#' + rec.index + ' ');
+        const strong = document.createElement('strong');
+        strong.textContent = rec.seed_domain;
+        const intentText = document.createTextNode(' (' + rec.intent_bucket + ')');
+        title.append(idxText, strong, intentText);
+
+        const reasonLine = document.createElement('div');
+        reasonLine.className = 'rec-meta';
+        reasonLine.textContent = (rec.classification_reasons || []).join(' • ');
+        left.append(title, reasonLine);
+
+        const right = document.createElement('div');
+        right.className = 'badges';
+        const tierBadge = document.createElement('span');
+        tierBadge.className = 'badge ' + rec.security_tier;
+        tierBadge.textContent = rec.security_tier;
+        right.appendChild(tierBadge);
+
+        if (rec.is_edited) {
+          const edBadge = document.createElement('span');
+          edBadge.className = 'badge edited';
+          edBadge.textContent = 'edited';
+          right.appendChild(edBadge);
+        }
+        if (rec.has_screenshot) {
+          const imgBadge = document.createElement('span');
+          imgBadge.className = 'badge img';
+          imgBadge.textContent = 'IMG';
+          right.appendChild(imgBadge);
+        }
+        for (const flag of rec.safety_flags || []) {
+          const flBadge = document.createElement('span');
+          flBadge.className = 'badge flag';
+          flBadge.textContent = flag;
+          right.appendChild(flBadge);
+        }
+
+        div.append(left, right);
+        div.addEventListener('click', () => openEditor(rec.index));
+        list.appendChild(div);
+      }
+
+      const startIdx = currentTotal === 0 ? 0 : (currentPage - 1) * perPage + 1;
+      const endIdx = Math.min(currentPage * perPage, currentTotal);
+      document.getElementById('pagination-info').textContent =
+        'Menampilkan ' + startIdx + '-' + endIdx + ' dari ' + currentTotal + ' record';
+    }
+
+    function updateScreenshotPreview(index, meta, submission) {
+      const linkEl = document.getElementById('ed-screenshot-link');
+      const imgEl = document.getElementById('ed-screenshot-img');
+      const emptyEl = document.getElementById('ed-screenshot-empty');
+      const statusEl = document.getElementById('screenshot-status');
+      const shotInfo = submission?.dossier_data?.bukti_aktif?.screenshot_utama;
+
+      if (meta?.has_screenshot) {
+        const url = '/api/records/' + index + '/screenshot?t=' + Date.now();
+        imgEl.src = url;
+        linkEl.href = url;
+        linkEl.style.display = 'block';
+        emptyEl.style.display = 'none';
+        const fp = shotInfo?.file_path || ('image/record-' + index + '.png');
+        const ts = shotInfo?.timestamp_wib ? ' | ' + shotInfo.timestamp_wib : '';
+        statusEl.textContent = 'Tersimpan: ' + fp + ts;
+        statusEl.className = 'status-text status-ok';
+      } else {
+        imgEl.removeAttribute('src');
+        linkEl.style.display = 'none';
+        emptyEl.style.display = 'block';
+        if (meta?.screenshot_error) {
+          statusEl.textContent = 'Gagal screenshot terakhir: ' + meta.screenshot_error;
+          statusEl.className = 'status-text status-error';
+        } else {
+          statusEl.textContent = 'Belum ada screenshot untuk record #' + index + '.';
+          statusEl.className = 'status-text';
+        }
+      }
+    }
+
+    async function openEditor(index) {
+      activeIndex = index;
+      const r = await api('/api/records/' + index + '/json');
+      const data = await r.json();
+      currentSubmission = data.submission;
+      document.getElementById('ed-team').value = currentSubmission?.claims_json?.team || '';
+      document.getElementById('ed-contact').value = currentSubmission?.claims_json?.contact || '';
+      document.getElementById('ed-summary').value = currentSubmission?.dossier_data?.sampul?.ringkasan || '';
+      if (data.metadata?.security_tier) {
+        document.getElementById('ed-tier').value = data.metadata.security_tier;
+      }
+      document.getElementById('ed-raw-json').value = JSON.stringify(currentSubmission, null, 2);
+      updateScreenshotPreview(index, data.metadata, currentSubmission);
+      setEditorStatus('Loaded record #' + index + ' (' + (currentSubmission?.claims_json?.seed_domain || '') + ')');
+      for (const el of document.querySelectorAll('.rec-item')) {
+        el.classList.toggle('selected', Number(el.dataset.index) === index);
+      }
+    }
+
+    document.getElementById('ed-team').addEventListener('input', (e) => {
+      syncTextareaFromQuickField((raw) => {
+        if (raw.claims_json) raw.claims_json.team = e.target.value;
+      });
+    });
+    document.getElementById('ed-contact').addEventListener('input', (e) => {
+      syncTextareaFromQuickField((raw) => {
+        if (raw.claims_json) raw.claims_json.contact = e.target.value;
+      });
+    });
+    document.getElementById('ed-summary').addEventListener('input', (e) => {
+      syncTextareaFromQuickField((raw) => {
+        if (raw.dossier_data?.sampul) raw.dossier_data.sampul.ringkasan = e.target.value;
+      });
+    });
+    document.getElementById('ed-raw-json').addEventListener('blur', syncQuickInputsFromTextarea);
+
+    document.getElementById('btn-load-default').addEventListener('click', async () => {
+      try {
+        document.getElementById('ingestion-status').textContent = 'Memuat CSV default...';
+        const r = await api('/api/csv/load-default', { method: 'POST' });
+        const data = await r.json();
+        document.getElementById('ingestion-status').textContent =
+          'Loaded ' + data.ingestion_summary.total_rows + ' rows (filtered: ' + data.filter_counts.total_filtered + ')';
+      } catch (err) {
+        document.getElementById('ingestion-status').textContent = 'Error: ' + err.message;
+      }
+    });
+
+    document.getElementById('csv-file-input').addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        document.getElementById('ingestion-status').textContent = 'Mengunggah CSV...';
+        const fd = new FormData();
+        fd.append('file', file);
+        const r = await api('/api/csv/upload', { method: 'POST', body: fd });
+        const data = await r.json();
+        document.getElementById('ingestion-status').textContent =
+          'Uploaded ' + data.ingestion_summary.total_rows + ' rows (filtered: ' + data.filter_counts.total_filtered + ')';
+      } catch (err) {
+        document.getElementById('ingestion-status').textContent = 'Error: ' + err.message;
+      }
+    });
+
+    document.getElementById('btn-run-check').addEventListener('click', async () => {
+      try {
+        document.getElementById('run-summary').textContent = 'Memproses...';
+        const mode = document.getElementById('check-mode').value;
+        const selType = document.getElementById('selection-type').value;
+        let selection = 'all';
+        if (selType === 'count') {
+          selection = { count: Number(document.getElementById('selection-count').value || '10') };
+        } else if (selType === 'range') {
+          selection = {
+            range: {
+              start: Number(document.getElementById('selection-start').value || '10'),
+              end: Number(document.getElementById('selection-end').value || '200'),
+            },
+          };
+        }
+        const includePotential = document.getElementById('opt-include-potential').checked;
+        const captureScreenshots = document.getElementById('opt-capture-screenshots').checked;
+        const body = {
+          mode,
+          selection,
+          include_synthetic: document.getElementById('opt-include-synthetic').checked,
+          include_potential: includePotential,
+          direct_only: !includePotential,
+          capture_screenshots: captureScreenshots,
+        };
+        const r = await api('/api/run-check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await r.json();
+        updateTierCounts(data.tier_counts);
+        const ssText = captureScreenshots ? ' (screenshots: ' + (data.screenshots_captured || 0) + ')' : '';
+        document.getElementById('run-summary').textContent =
+          'Selected ' + data.selected_count + ' of ' + data.total_filtered + ' filtered records' + ssText;
+        currentPage = 1;
+        await loadRecords();
+        if (data.records_summary && data.records_summary.length > 0) {
+          await openEditor(data.records_summary[0].index);
+        }
+      } catch (err) {
+        document.getElementById('run-summary').textContent = 'Error: ' + err.message;
+      }
+    });
+
+    for (const btn of document.querySelectorAll('button.tab')) {
+      btn.addEventListener('click', async () => {
+        for (const b of document.querySelectorAll('button.tab')) b.classList.remove('active');
+        btn.classList.add('active');
+        activeTier = btn.dataset.tier || 'all';
+        currentPage = 1;
+        await loadRecords();
+      });
+    }
+
+    document.getElementById('search-input').addEventListener('input', () => {
+      currentPage = 1;
+      loadRecords().catch(console.error);
+    });
+
+    document.getElementById('btn-prev-page').addEventListener('click', () => {
+      if (currentPage > 1) {
+        currentPage -= 1;
+        loadRecords().catch(console.error);
+      }
+    });
+
+    document.getElementById('btn-next-page').addEventListener('click', () => {
+      if (currentPage * perPage < currentTotal) {
+        currentPage += 1;
+        loadRecords().catch(console.error);
+      }
+    });
+
+    document.getElementById('btn-add-claim').addEventListener('click', () => {
+      try {
+        const raw = JSON.parse(document.getElementById('ed-raw-json').value);
+        const code = document.getElementById('ed-item-code').value;
+        const page = Math.max(1, Number(document.getElementById('ed-evidence-page').value || '1'));
+        if (!Array.isArray(raw.claims_json.claims)) raw.claims_json.claims = [];
+        raw.claims_json.claims.push({ item_code: code, evidence_page: page });
+        document.getElementById('ed-raw-json').value = JSON.stringify(raw, null, 2);
+        setEditorStatus('Added item_code ' + code + ' (klik Save Edits untuk menyimpan).');
+      } catch (err) {
+        setEditorStatus('JSON tidak valid: ' + err.message, true);
+      }
+    });
+
+    document.getElementById('btn-save-edits').addEventListener('click', async () => {
+      if (activeIndex === null) return;
+      try {
+        const raw = JSON.parse(document.getElementById('ed-raw-json').value);
+        const team = document.getElementById('ed-team').value;
+        const contact = document.getElementById('ed-contact').value;
+        const summary = document.getElementById('ed-summary').value;
+        const tier = document.getElementById('ed-tier').value;
+
+        if (raw.claims_json) {
+          if (team !== '') raw.claims_json.team = team;
+          if (contact !== '') raw.claims_json.contact = contact;
+        }
+        if (raw.dossier_data?.sampul && summary !== '') {
+          raw.dossier_data.sampul.ringkasan = summary;
+        }
+        document.getElementById('ed-raw-json').value = JSON.stringify(raw, null, 2);
+
+        const r = await api('/api/records/' + activeIndex + '/json', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ submission: raw, security_tier: tier }),
+        });
+        const resData = await r.json();
+        if (resData.tier_counts) updateTierCounts(resData.tier_counts);
+        setEditorStatus('Saved record #' + activeIndex);
+        await loadRecords();
+      } catch (err) {
+        setEditorStatus('Gagal menyimpan: ' + err.message, true);
+      }
+    });
+
+    document.getElementById('btn-reset-edits').addEventListener('click', async () => {
+      if (activeIndex === null) return;
+      try {
+        const r = await api('/api/records/' + activeIndex + '/reset', { method: 'POST' });
+        const resData = await r.json();
+        if (resData.tier_counts) updateTierCounts(resData.tier_counts);
+        await openEditor(activeIndex);
+        setEditorStatus('Reset record #' + activeIndex);
+        await loadRecords();
+      } catch (err) {
+        setEditorStatus('Gagal reset: ' + err.message, true);
+      }
+    });
+
+    document.getElementById('btn-download-single').addEventListener('click', async () => {
+      if (activeIndex === null) return;
+      try {
+        const r = await api('/api/records/' + activeIndex + '/download');
+        const blob = await r.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'record-' + activeIndex + '.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (err) {
+        setEditorStatus('Gagal download: ' + err.message, true);
+      }
+    });
+
+    document.getElementById('btn-capture-screenshot').addEventListener('click', async () => {
+      if (activeIndex === null) return;
+      const statusEl = document.getElementById('screenshot-status');
+      try {
+        statusEl.textContent = 'Mengambil screenshot headless Chrome/Edge untuk record #' + activeIndex + '...';
+        statusEl.className = 'status-text';
+        const r = await api('/api/records/' + activeIndex + '/screenshot', { method: 'POST' });
+        const data = await r.json();
+        if (data.submission) {
+          currentSubmission = data.submission;
+          document.getElementById('ed-raw-json').value = JSON.stringify(currentSubmission, null, 2);
+        }
+        updateScreenshotPreview(activeIndex, { has_screenshot: true }, currentSubmission);
+        setEditorStatus('Screenshot record #' + activeIndex + ' berhasil (' + data.byte_len + ' bytes)');
+        await loadRecords();
+      } catch (err) {
+        statusEl.textContent = 'Gagal screenshot: ' + err.message;
+        statusEl.className = 'status-text status-error';
+      }
+    });
+
+    document.getElementById('btn-export-zip').addEventListener('click', async () => {
+      try {
+        const split = document.getElementById('split-by-tier').checked;
+        const useFolders = document.getElementById('opt-folder-json-image').checked;
+        const r = await api('/api/export/zip', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tier_filter: activeTier,
+            split_by_tier: split,
+            package_layout: useFolders ? 'json_and_image' : 'legacy',
+          }),
+        });
+        const blob = await r.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'hackathon-303-export.zip';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (err) {
+        document.getElementById('run-summary').textContent = 'Export error: ' + err.message;
+      }
+    });
+
+    document.getElementById('btn-export-folder').addEventListener('click', async () => {
+      const statusEl = document.getElementById('export-folder-status');
+      try {
+        statusEl.textContent = 'Menyimpan folder json/ & image/ ke disk...';
+        statusEl.className = 'status-text';
+        const split = document.getElementById('split-by-tier').checked;
+        const r = await api('/api/export/folder', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tier_filter: activeTier,
+            split_by_tier: split,
+            package_layout: 'json_and_image',
+          }),
+        });
+        const data = await r.json();
+        statusEl.textContent =
+          'Tersimpan di ' + data.out_dir + ' (' + data.json_count + ' JSON, ' + data.image_count + ' PNG)';
+        statusEl.className = 'status-text status-ok';
+      } catch (err) {
+        statusEl.textContent = 'Gagal export folder: ' + err.message;
+        statusEl.className = 'status-text status-error';
+      }
+    });
+
+    initItemCodes().catch(console.error);
+  })();
+  </script>
+</body>
+</html>

@@ -1,258 +1,172 @@
-use std::collections::HashSet;
+use std::path::Path;
 
-use csv::{ReaderBuilder, StringRecord};
 use serde::Serialize;
-use url::{Host, Url};
+use serde_json::Value;
 
-const ADDRESSES: &[&str] = &["url", "link", "observed_url", "url_indikator_json"];
-const DOMAINS: &[&str] = &["host", "seed_domain", "domain", "bentuk_catat", "norm_key"];
-const CATEGORIES: &[&str] = &[
-    "kategori_asal",
-    "kategori",
-    "category",
-    "kelompok_audit_json",
-    "jenis_asal",
+pub mod classifier;
+pub mod csv_ingest;
+pub mod filter;
+pub mod models;
+pub mod normalize;
+pub mod osint;
+pub mod safety;
+pub mod screenshot;
+pub mod server;
+pub mod template;
+
+pub const MASTER_TEMPLATE_JSON: &str =
+    include_str!("../assets/master-submission-template.json");
+pub const ITEM_CODES_JSON: &str =
+    include_str!("../assets/item-codes.json");
+
+pub const DEFAULT_CSV_PATH: &str = r"c:\Users\acer\Downloads\audit-data-rifsan.csv";
+
+pub const REQUIRED_TOP_LEVEL_KEYS: [&str; 4] = [
+    "_schema_info",
+    "internal_tracking",
+    "claims_json",
+    "dossier_data",
 ];
-const TITLES: &[&str] = &["title", "page_title", "nama_situs", "merek_terkait", "name"];
-const SOURCES: &[&str] = &["sumber_penemuan", "sumber_data", "source", "file_sumber"];
-const REFERENCES: &[&str] = &[
-    "bukti_url_atau_screenshot",
-    "referensi_publik",
-    "referensi_kasus_publik",
+
+pub const REQUIRED_DOSSIER_SECTIONS: [&str; 10] = [
+    "sampul",
+    "bukti_aktif",
+    "elemen_judol",
+    "klaster_operator",
+    "instrumen_pembayaran",
+    "iklan_dan_pelacak",
+    "klaim_legal",
+    "akses_lebih_dalam_dan_info_sensitif",
+    "tindakan_dan_status_down",
+    "penutup",
 ];
-const NOTES: &[&str] = &["alasan_dicurigai", "alasan", "catatan", "note"];
 
-#[derive(Debug, Serialize)]
-pub struct Bundle {
-    pub schema_version: u8,
-    pub summary: Summary,
-    pub records: Vec<Draft>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppInfo {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub status: &'static str,
+    pub milestone: &'static str,
+    pub default_csv_path: &'static str,
+    pub default_csv_exists: bool,
+    pub template_valid: bool,
+    pub item_codes_count: usize,
 }
 
-#[derive(Debug, Default, Serialize)]
-pub struct Summary {
-    pub source_rows: usize,
-    pub drafts: usize,
-    pub duplicates: usize,
-    pub skipped: usize,
-}
+pub fn validate_master_template() -> Result<Value, String> {
+    let val: Value = serde_json::from_str(MASTER_TEMPLATE_JSON)
+        .map_err(|e| format!("Invalid master-submission-template.json: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "master-submission-template.json root must be a JSON object".to_string())?;
 
-#[derive(Debug, Serialize)]
-pub struct Draft {
-    pub source_row: u64,
-    pub internal_tracking: Tracking,
-    pub claims_json: Claims,
-    pub dossier_data: Dossier,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Tracking {
-    pub nama_situs: String,
-    pub observed_url: Option<String>,
-    pub status_internal: &'static str,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Claims {
-    pub seed_domain: String,
-    pub kategori_sumber: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Dossier {
-    pub sumber: Option<String>,
-    pub referensi: Option<String>,
-    pub catatan: Option<String>,
-}
-
-pub fn convert_csv(bytes: &[u8]) -> Result<Bundle, String> {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let delimiter = guess_delimiter(bytes);
-    let mut reader = ReaderBuilder::new().delimiter(delimiter).from_reader(bytes);
-    let header = reader.headers().map_err(|e| e.to_string())?;
-    let headers: Vec<_> = header.iter().map(header_key).collect();
-    if !ADDRESSES
-        .iter()
-        .chain(DOMAINS)
-        .any(|key| headers.iter().any(|h| h.as_str() == *key))
-    {
-        return Err("CSV perlu kolom URL, link, host, atau domain.".to_owned());
-    }
-    let mut summary = Summary::default();
-    let mut records = Vec::new();
-    let mut seen = HashSet::new();
-    for (index, row) in reader.records().enumerate() {
-        let row = row.map_err(|e| format!("CSV tidak dapat dibaca: {e}"))?;
-        summary.source_rows += 1;
-        let url_and_domain = cell(&row, &headers, ADDRESSES).and_then(|value| {
-            value
-                .split(" | ")
-                .find_map(|part| parse_address(part).map(|parsed| (part.trim().to_owned(), parsed)))
-        });
-        let (domain, observed_url, key) = if let Some((value, (domain, key))) = url_and_domain {
-            (domain, Some(value), key)
-        } else if let Some((domain, _)) =
-            cell(&row, &headers, DOMAINS).and_then(|host| parse_address(host))
-        {
-            let key = domain.clone();
-            (domain, None, key)
-        } else {
-            summary.skipped += 1;
-            continue;
-        };
-        if !seen.insert(key) {
-            summary.duplicates += 1;
-            continue;
-        }
-        let source_row = row.position().map_or(index as u64 + 2, |p| p.line());
-        records.push(Draft {
-            source_row,
-            internal_tracking: Tracking {
-                nama_situs: cell(&row, &headers, TITLES).unwrap_or(&domain).to_owned(),
-                observed_url,
-                status_internal: "draft_baru",
-            },
-            claims_json: Claims {
-                seed_domain: domain,
-                kategori_sumber: cell(&row, &headers, CATEGORIES).map(str::to_owned),
-            },
-            dossier_data: Dossier {
-                sumber: cell(&row, &headers, SOURCES).map(str::to_owned),
-                referensi: cell(&row, &headers, REFERENCES).map(str::to_owned),
-                catatan: cell(&row, &headers, NOTES).map(str::to_owned),
-            },
-        });
-    }
-    summary.drafts = records.len();
-    Ok(Bundle {
-        schema_version: 1,
-        summary,
-        records,
-    })
-}
-
-fn header_key(value: &str) -> String {
-    value.trim().to_ascii_lowercase().replace([' ', '-'], "_")
-}
-
-fn cell<'a>(row: &'a StringRecord, headers: &[String], names: &[&str]) -> Option<&'a str> {
-    names.iter().find_map(|name| {
-        headers
-            .iter()
-            .position(|key| key.as_str() == *name)
-            .and_then(|index| row.get(index))
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    })
-}
-
-fn guess_delimiter(bytes: &[u8]) -> u8 {
-    let mut best = (0, b',');
-    for delimiter in [b',', b';', b'\t'] {
-        let mut reader = ReaderBuilder::new().delimiter(delimiter).from_reader(bytes);
-        if let Ok(header) = reader.headers() {
-            let count = header
-                .iter()
-                .map(header_key)
-                .filter(|key| {
-                    ADDRESSES
-                        .iter()
-                        .chain(DOMAINS)
-                        .any(|name| key.as_str() == *name)
-                })
-                .count();
-            if count > best.0 {
-                best = (count, delimiter);
-            }
+    for key in REQUIRED_TOP_LEVEL_KEYS {
+        if !obj.contains_key(key) {
+            return Err(format!("Missing required top-level key: {key}"));
         }
     }
-    best.1
+
+    let dossier = obj
+        .get("dossier_data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "dossier_data must be a JSON object".to_string())?;
+    for section in REQUIRED_DOSSIER_SECTIONS {
+        if !dossier.contains_key(section) {
+            return Err(format!("Missing required dossier_data section: {section}"));
+        }
+    }
+
+    Ok(val)
 }
 
-fn parse_address(raw: &str) -> Option<(String, String)> {
-    let cleaned = raw.trim().replace("[.]", ".");
-    if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let address = if let Some(rest) = cleaned.strip_prefix("hxxps://") {
-        format!("https://{rest}")
-    } else if let Some(rest) = cleaned.strip_prefix("hxxp://") {
-        format!("http://{rest}")
-    } else if cleaned.contains("://") {
-        cleaned
+pub fn parse_item_codes_count() -> Result<usize, String> {
+    let val: Value = serde_json::from_str(ITEM_CODES_JSON)
+        .map_err(|e| format!("Invalid item-codes.json: {e}"))?;
+    let items = val
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "item-codes.json missing 'items' array".to_string())?;
+    Ok(items.len())
+}
+
+pub fn health_status() -> AppInfo {
+    let template_valid = validate_master_template().is_ok();
+    let item_codes_count = parse_item_codes_count().unwrap_or(0);
+    let status = if template_valid && item_codes_count > 0 {
+        "ok"
     } else {
-        format!("https://{cleaned}")
+        "degraded"
     };
-    let parsed = Url::parse(&address).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return None;
+
+    AppInfo {
+        name: env!("CARGO_PKG_NAME"),
+        version: env!("CARGO_PKG_VERSION"),
+        status,
+        milestone: "M3-complete",
+        default_csv_path: DEFAULT_CSV_PATH,
+        default_csv_exists: Path::new(DEFAULT_CSV_PATH).is_file(),
+        template_valid,
+        item_codes_count,
     }
-    let Host::Domain(host) = parsed.host()? else {
-        return None;
-    };
-    let host = host.trim_end_matches('.');
-    let domain = host.strip_prefix("www.").unwrap_or(host);
-    if !domain.contains('.')
-        || domain.ends_with(".onion")
-        || domain.split('.').any(|label| {
-            label.is_empty()
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        })
-    {
-        return None;
-    }
-    let mut key = domain.to_owned();
-    if let Some(port) = parsed.port() {
-        key.push_str(&format!(":{port}"));
-    }
-    key.push_str(parsed.path().trim_end_matches('/'));
-    if let Some(query) = parsed.query() {
-        key.push('?');
-        key.push_str(query);
-    }
-    Some((domain.to_owned(), key))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
-    fn imports_quoted_fields_and_deduplicates_only_matching_pages() {
-        let data = b"link,kategori_asal,alasan\nhttps://www.demo.example/one/,Test,\"A, B\"\nhttp://demo.example/one,Test,Duplicate\nhttps://demo.example/two,Test,Other\n";
-        let out = convert_csv(data).unwrap();
-        assert_eq!(out.summary.drafts, 2);
-        assert_eq!(out.summary.duplicates, 1);
-        assert_eq!(out.records[0].dossier_data.catatan.as_deref(), Some("A, B"));
-        assert_eq!(out.records[1].source_row, 4);
+    fn embedded_master_template_parses_and_preserves_required_keys() {
+        let val = validate_master_template().expect("master-submission-template.json must validate");
+        let obj = val.as_object().expect("root must be object");
+        assert_eq!(obj.len(), 4);
+        for key in REQUIRED_TOP_LEVEL_KEYS {
+            assert!(obj.contains_key(key), "missing top-level key {key}");
+        }
+        let dossier = obj["dossier_data"]
+            .as_object()
+            .expect("dossier_data must be object");
+        assert_eq!(dossier.len(), 10);
+        for section in REQUIRED_DOSSIER_SECTIONS {
+            assert!(dossier.contains_key(section), "missing dossier section {section}");
+        }
+        assert_eq!(val["_schema_info"]["handbook_version"], "1.0");
+        assert_eq!(val["claims_json"]["category_claim"], "judol");
     }
 
     #[test]
-    fn accepts_host_only_and_defanged_sentinel_rows() {
-        let data = b"\xef\xbb\xbfhost;url_indikator_json;kelompok_audit_json\nsite.example;;Sample\nother.example;hxxps://other[.]example/page;Imported\n";
-        let out = convert_csv(data).unwrap();
-        assert_eq!(out.summary.drafts, 2);
-        assert!(out.records[0].internal_tracking.observed_url.is_none());
-        assert_eq!(
-            out.records[1].internal_tracking.observed_url.as_deref(),
-            Some("hxxps://other[.]example/page")
-        );
+    fn embedded_item_codes_parses_and_contains_all_40_entries() {
+        let val: Value =
+            serde_json::from_str(ITEM_CODES_JSON).expect("item-codes.json must parse as JSON");
+        assert_eq!(val["handbook_version"], "1.0");
+
+        let allowed = val["rules_summary"]["allowed_categories"]
+            .as_array()
+            .expect("allowed_categories must be an array");
+        assert_eq!(allowed.len(), 4);
+
+        let items = val["items"].as_array().expect("items must be an array");
+        assert_eq!(items.len(), 40);
+
+        let mut seen_codes = HashSet::new();
+        for item in items {
+            let code = item["item_code"].as_str().unwrap_or("");
+            assert!(!code.is_empty());
+            assert!(seen_codes.insert(code.to_string()), "duplicate item_code: {code}");
+            assert!(!item["group"].as_str().unwrap_or("").is_empty());
+            assert!(!item["class"].as_str().unwrap_or("").is_empty());
+            assert!(!item["criteria"].as_str().unwrap_or("").is_empty());
+            assert!(item["points"].as_u64().is_some());
+        }
     }
 
     #[test]
-    fn rejects_invalid_input_and_skips_non_web_addresses() {
-        assert!(convert_csv(b"label,value\na,b\n").is_err());
-        assert!(convert_csv(b"url,category\nvalid.example\n").is_err());
-        let out =
-            convert_csv(b"url\nfile://a.example/test\nhttps://name:pass@a.example/\n").unwrap();
-        assert_eq!(out.summary.skipped, 2);
-        assert!(out.records.is_empty());
+    fn health_status_reports_ok() {
+        let info = health_status();
+        assert_eq!(info.name, "hackathon-303-app");
+        assert_eq!(info.status, "ok");
+        assert!(info.template_valid);
+        assert_eq!(info.item_codes_count, 40);
     }
 }

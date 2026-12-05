@@ -1,101 +1,53 @@
-use std::{
-    env, fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use std::net::SocketAddr;
+use std::process::ExitCode;
 
-use axum::{
-    Json, Router,
-    body::Bytes,
-    extract::DefaultBodyLimit,
-    http::StatusCode,
-    response::Html,
-    routing::{get, post},
-};
-use hackton_json_maker::{Bundle, convert_csv};
-use serde_json::{Value, json};
-
-const LIMIT: usize = 16 * 1024 * 1024;
-const PAGE: &str = include_str!("../assets/index.html");
+use hackathon_303_app::server::{AppState, build_router};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if let Err(error) = run().await {
-        eprintln!("{error}");
+    let info = hackathon_303_app::health_status();
+    if info.status != "ok" || !info.template_valid || info.item_codes_count != 40 {
+        eprintln!("Crate assets failed validation.");
         return ExitCode::FAILURE;
     }
-    ExitCode::SUCCESS
-}
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args_os().skip(1);
-    if let Some(command) = args.next() {
-        if command == "--help" || command == "-h" {
-            println!("hackton-json-maker [--convert INPUT.csv OUTPUT.json]");
-            return Ok(());
-        }
-        if command != "--convert" {
-            return Err("Gunakan --help untuk melihat opsi.".into());
-        }
-        let input = PathBuf::from(args.next().ok_or("Tentukan file CSV.")?);
-        let output = PathBuf::from(args.next().ok_or("Tentukan file JSON tujuan.")?);
-        if args.next().is_some() {
-            return Err("Format: --convert INPUT.csv OUTPUT.json".into());
-        }
-        return convert_file(&input, &output);
-    }
+    let bind_addr = std::env::var("H303_BIND_ADDR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            let port = std::env::var("PORT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "3030".to_string());
+            format!("127.0.0.1:{port}")
+        });
 
-    let listener = match tokio::net::TcpListener::bind("127.0.0.1:3030").await {
-        Ok(listener) => listener,
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            tokio::net::TcpListener::bind("127.0.0.1:0").await?
+    let addr: SocketAddr = match bind_addr.parse() {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("Invalid bind address '{bind_addr}': {err}");
+            return ExitCode::FAILURE;
         }
-        Err(error) => return Err(error.into()),
     };
-    println!("Hackton JSON Maker: http://{}", listener.local_addr()?);
-    let app = Router::new()
-        .route("/", get(|| async { Html(PAGE) }))
-        .route("/api/convert", post(convert))
-        .layer(DefaultBodyLimit::max(LIMIT));
-    axum::serve(listener, app).await?;
-    Ok(())
-}
 
-fn convert_file(input: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    if fs::metadata(input)?.len() > LIMIT as u64 {
-        return Err("CSV melebihi 16 MiB.".into());
+    let state = AppState::from_env();
+    let app = build_router(state);
+
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("Failed to bind server on {addr}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let local_addr = listener.local_addr().unwrap_or(addr);
+    println!("Hackathon 303 Operations server listening at http://{local_addr}");
+
+    if let Err(err) = axum::serve(listener, app).await {
+        eprintln!("Server exited with error: {err}");
+        return ExitCode::FAILURE;
     }
-    let bundle = convert_csv(&fs::read(input)?)?;
-    let body = serde_json::to_vec_pretty(&bundle)?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)?;
-    file.write_all(&body)?;
-    file.write_all(b"\n")?;
-    println!(
-        "{} draf disimpan ke {}",
-        bundle.summary.drafts,
-        output.display()
-    );
-    Ok(())
-}
 
-async fn convert(body: Bytes) -> Result<Json<Bundle>, (StatusCode, Json<Value>)> {
-    tokio::task::spawn_blocking(move || convert_csv(&body))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Konversi gagal."})),
-            )
-        })?
-        .map(Json)
-        .map_err(|error| {
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({"error": error})),
-            )
-        })
+    ExitCode::SUCCESS
 }

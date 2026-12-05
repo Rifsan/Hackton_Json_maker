@@ -1,0 +1,149 @@
+{
+  "_schema_info": {
+    "description": "Template master lengkap untuk web pendataan Hackathon 303 (kosong/null by default, siap diisi per kasus).",
+    "handbook_version": "1.0",
+    "safety_note": "Gunakan hanya untuk pendataan OSINT/bukti publik dan laporan abuse resmi; tidak untuk serangan destruktif atau peretasan tanpa otorisasi."
+  },
+  "internal_tracking": {
+    "id": "",
+    "nama_situs": "",
+    "observed_url": "",
+    "status_internal": "draft_baru",
+    "assigned_to": "",
+    "created_at": null,
+    "updated_at": null
+  },
+  "claims_json": {
+    "submission_id": "",
+    "team": "",
+    "seed_domain": "",
+    "category_claim": "judol",
+    "found_at": null,
+    "claims": [],
+    "cluster_claim": [],
+    "tools_used": [],
+    "ai_used": [],
+    "contact": ""
+  },
+  "dossier_data": {
+    "sampul": {
+      "waktu_submit": null,
+      "klaster_id": "",
+      "klasifikasi_data": "Publik",
+      "ringkasan": "",
+      "pernyataan_integritas": {
+        "bukti_apa_adanya": true,
+        "screenshot_tidak_diedit": true,
+        "ai_metode_ringkas": ""
+      }
+    },
+    "bukti_aktif": {
+      "http_status": null,
+      "http_headers_ringkas": "",
+      "ip_publik": [],
+      "asn": "",
+      "registrar": "",
+      "nameservers": [],
+      "whois_created_at": null,
+      "whois_updated_at": null,
+      "origin_ip_terdeteksi": null,
+      "urlscan_permalink": null,
+      "screenshot_utama": {
+        "file_path": null,
+        "url_terlihat": "",
+        "timestamp_wib": null
+      }
+    },
+    "elemen_judol": {
+      "kata_kunci_promosi": [],
+      "halaman_rtp": null,
+      "provider_game": [],
+      "halaman_deposit_wd": null,
+      "pasaran_togel": [],
+      "minimal_deposit_idr": null,
+      "minimal_withdraw_idr": null,
+      "jam_operasional": ""
+    },
+    "klaster_operator": {
+      "anggota": [],
+      "san_sertifikat": [],
+      "ns_pair": [],
+      "origin_ip_bersama": null,
+      "apk_package_name": null,
+      "apk_cert_sha256": null,
+      "peringatan_metodologis": "NS pair dan IP bersama adalah sinyal lemah; klaster wajib memakai >=2 kelas sinyal independen.",
+      "screenshot_link_alternatif": null
+    },
+    "instrumen_pembayaran": {
+      "bank": [],
+      "ewallet": [],
+      "qris": [],
+      "virtual_account": [],
+      "payment_gateway_teridentifikasi": null,
+      "minimal_deposit_idr": null,
+      "mata_uang": "IDR",
+      "screenshot_deposit": null
+    },
+    "iklan_dan_pelacak": {
+      "google_analytics_id": null,
+      "google_tag_manager_id": null,
+      "google_adsense_id": null,
+      "meta_pixel_id": null,
+      "affiliate_params": [],
+      "redirect_chain": [],
+      "screenshot_network": null
+    },
+    "klaim_legal": {
+      "klaim_lisensi": null,
+      "badge_tercantum": [],
+      "halaman_tos": null,
+      "entitas_tercantum": null,
+      "ketidaksesuaian": null
+    },
+    "akses_lebih_dalam_dan_info_sensitif": {
+      "deep_dirlist": { "status_http": null, "url": null, "ringkasan": null },
+      "deep_sourcemap": { "status_http": null, "url": null, "ringkasan": null },
+      "deep_git": { "status_http": null, "url": null, "remote_atau_head": null },
+      "deep_log": { "status_http": null, "url": null, "cuplikan_log": null },
+      "deep_env": { "status_http": null, "url": null, "variabel_terbaca": [] },
+      "deep_pma": { "status_http": null, "url": null, "ringkasan": null },
+      "deep_sql": { "status_http": null, "url": null, "nama_berkas": null },
+      "deep_source": { "arsip_hash_sha256": null, "ringkasan": null },
+      "deep_data": { "tabel_terbaca": [], "ringkasan": null },
+      "deep_write": {
+        "terbukti": false,
+        "before_after_note": null,
+        "sudah_dikembalikan": null
+      },
+      "informasi_sensitif_terekspos": {
+        "catatan_kepatuhan": "Bagian 12 & 9.2 #11: jangan unggah NIK/HP korban ke grup atau dossier di luar bukti sah yang terpampang di target.",
+        "variabel_atau_kredensial_terbaca": [],
+        "temuan_lainnya": []
+      },
+      "screenshot_bukti": null
+    },
+    "tindakan_dan_status_down": {
+      "laporan_dikirim": [],
+      "status_efek_baseline": {
+        "safe_browsing": null,
+        "indeks_google_count": null,
+        "dns_status": null,
+        "play_store_status": null,
+        "dicatat_pada": null
+      },
+      "status_efek_setelah_tindakan": {
+        "is_down_atau_nxdomain": false,
+        "http_status_terakhir": null,
+        "dns_terakhir": null,
+        "diblokir_jejaring_id": false,
+        "iklan_atau_app_dicabut": false,
+        "dicek_pada": null,
+        "bukti_down_atau_blokir": null
+      }
+    },
+    "penutup": {
+      "pekerjaan_belum_dilakukan": [],
+      "pernyataan_penutup": ""
+    }
+  }
+}

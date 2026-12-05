@@ -1,7 +1,9 @@
 /target/
-/exports/
-*.csv
+/hackathon-303-exports/
 *.exe
 *.pdb
+*.csv
+*.zip
 .env
 .env.*
+tmp/
