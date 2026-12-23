@@ -47,3 +47,8 @@ Kemudian buka `http://127.0.0.1:3030` di browser.
 cargo test --lib
 cargo test --test m3_server_tests
 ```
+
+## Contributors
+
+- [@Rifsan](https://github.com/Rifsan) — Author & Maintainer
+- [@b4its](https://github.com/b4its) — Contributor
